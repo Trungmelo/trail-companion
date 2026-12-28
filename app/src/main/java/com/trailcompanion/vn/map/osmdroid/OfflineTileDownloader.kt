@@ -3,6 +3,8 @@ package com.trailcompanion.vn.map.osmdroid
 import android.content.Context
 import com.trailcompanion.vn.BuildConfig
 import com.trailcompanion.vn.core.model.GeoPoint3D
+import com.trailcompanion.vn.core.model.MapVisibleBounds
+import com.trailcompanion.vn.core.model.OfflineDetailLevel
 import com.trailcompanion.vn.core.model.TrailTrack
 import com.trailcompanion.vn.map.contract.OsmTileStyle
 import kotlinx.coroutines.Dispatchers
@@ -33,7 +35,7 @@ import kotlin.math.tan
  */
 object OfflineTileDownloader {
 
-    private const val MAX_TILES_PER_DOWNLOAD = 900
+    private const val MAX_TILES_PER_STYLE = 2_400
     private const val AVG_KB_PER_TILE = 24.0
 
     data class OfflineAreaBounds(
@@ -47,11 +49,11 @@ object OfflineTileDownloader {
     )
 
     val presetRegionsVn: List<OfflineAreaBounds> = listOf(
-        OfflineAreaBounds("Đà Lạt – Đèo Prenn", 11.83, 12.02, 108.36, 108.54, 11, 15),
-        OfflineAreaBounds("TP.HCM – Trung tâm", 10.68, 10.88, 106.58, 106.80, 11, 15),
-        OfflineAreaBounds("Hà Nội – Trung tâm", 20.94, 21.10, 105.74, 105.92, 11, 15),
-        OfflineAreaBounds("Hà Giang – Đèo Mã Pí Lèng", 23.08, 23.36, 105.24, 105.54, 11, 15),
-        OfflineAreaBounds("Đà Nẵng – Đèo Hải Vân", 16.00, 16.25, 108.05, 108.30, 11, 15)
+        OfflineAreaBounds("Đà Lạt – Đèo Prenn", 11.83, 12.02, 108.36, 108.54, 11, 16),
+        OfflineAreaBounds("TP.HCM – Trung tâm", 10.68, 10.88, 106.58, 106.80, 11, 16),
+        OfflineAreaBounds("Hà Nội – Trung tâm", 20.94, 21.10, 105.74, 105.92, 11, 16),
+        OfflineAreaBounds("Hà Giang – Đèo Mã Pí Lèng", 23.08, 23.36, 105.24, 105.54, 11, 16),
+        OfflineAreaBounds("Đà Nẵng – Đèo Hải Vân", 16.00, 16.25, 108.05, 108.30, 11, 16)
     )
 
     fun createOpenTopoTileSource(): OnlineTileSourceBase = XYTileSource(
@@ -68,7 +70,33 @@ object OfflineTileDownloader {
         "© OpenStreetMap contributors, SRTM | © OpenTopoMap"
     )
 
-    fun boundsForTrack(track: TrailTrack): OfflineAreaBounds? {
+    /**
+     * Tạo vùng tải từ khung màn hình bản đồ người dùng đang kéo/zoom tới (BUG-005 & SUG-002).
+     */
+    fun boundsForVisibleScreen(
+        visible: MapVisibleBounds,
+        detailLevel: OfflineDetailLevel = OfflineDetailLevel.RIDING
+    ): OfflineAreaBounds {
+        // Giới hạn span tối đa ~0.45 độ (~50km) để tránh kẹt bộ nhớ khi tải zoom 16-17
+        val centerLat = (visible.minLat + visible.maxLat) / 2.0
+        val centerLon = (visible.minLon + visible.maxLon) / 2.0
+        val halfLat = min((visible.maxLat - visible.minLat) / 2.0, 0.22).coerceAtLeast(0.015)
+        val halfLon = min((visible.maxLon - visible.minLon) / 2.0, 0.22).coerceAtLeast(0.015)
+        return OfflineAreaBounds(
+            labelVn = "Vùng đang xem trên màn hình",
+            minLat = (centerLat - halfLat).coerceIn(-85.0, 85.0),
+            maxLat = (centerLat + halfLat).coerceIn(-85.0, 85.0),
+            minLon = (centerLon - halfLon).coerceIn(-180.0, 180.0),
+            maxLon = (centerLon + halfLon).coerceIn(-180.0, 180.0),
+            minZoom = 11,
+            maxZoom = detailLevel.maxZoom
+        )
+    }
+
+    fun boundsForTrack(
+        track: TrailTrack,
+        detailLevel: OfflineDetailLevel = OfflineDetailLevel.RIDING
+    ): OfflineAreaBounds? {
         if (track.points.isEmpty()) return null
         var minLat = Double.MAX_VALUE
         var maxLat = -Double.MAX_VALUE
@@ -80,7 +108,7 @@ object OfflineTileDownloader {
             minLon = min(minLon, p.longitude)
             maxLon = max(maxLon, p.longitude)
         }
-        val pad = 0.025 // ~2.8km mỗi phía dọc cung đường
+        val pad = 0.018 // ~2km mỗi phía dọc cung đường để zoom 16-17 vẫn gọn dung lượng
         return OfflineAreaBounds(
             labelVn = "Cung: ${track.name.take(26)}",
             minLat = (minLat - pad).coerceIn(-85.0, 85.0),
@@ -88,19 +116,23 @@ object OfflineTileDownloader {
             minLon = (minLon - pad).coerceIn(-180.0, 180.0),
             maxLon = (maxLon + pad).coerceIn(-180.0, 180.0),
             minZoom = 11,
-            maxZoom = 15
+            maxZoom = detailLevel.maxZoom
         )
     }
 
-    fun boundsAroundPoint(point: GeoPoint3D, radiusDeg: Double = 0.06): OfflineAreaBounds =
+    fun boundsAroundPoint(
+        point: GeoPoint3D,
+        radiusDeg: Double = 0.045,
+        detailLevel: OfflineDetailLevel = OfflineDetailLevel.RIDING
+    ): OfflineAreaBounds =
         OfflineAreaBounds(
-            labelVn = "Quanh vị trí hiện tại (~12km)",
+            labelVn = "Quanh vị trí hiện tại (~10km)",
             minLat = (point.latitude - radiusDeg).coerceIn(-85.0, 85.0),
             maxLat = (point.latitude + radiusDeg).coerceIn(-85.0, 85.0),
             minLon = (point.longitude - radiusDeg).coerceIn(-180.0, 180.0),
             maxLon = (point.longitude + radiusDeg).coerceIn(-180.0, 180.0),
             minZoom = 11,
-            maxZoom = 15
+            maxZoom = detailLevel.maxZoom
         )
 
     fun estimateTileCount(bounds: OfflineAreaBounds, stylesCount: Int = 1): Int {
@@ -113,9 +145,9 @@ object OfflineTileDownloader {
             val dx = max(1, xMax - xMin + 1)
             val dy = max(1, yMax - yMin + 1)
             total += dx * dy
-            if (total > MAX_TILES_PER_DOWNLOAD) break
+            if (total > MAX_TILES_PER_STYLE) break
         }
-        return min(total, MAX_TILES_PER_DOWNLOAD) * stylesCount
+        return min(total, MAX_TILES_PER_STYLE) * stylesCount
     }
 
     fun estimateDownloadMb(tileCount: Int): Double =
@@ -166,13 +198,13 @@ object OfflineTileDownloader {
                     val yMax = latToTileY(bounds.minLat, z)
                     for (x in xMin..xMax) {
                         for (y in yMin..yMax) {
-                            if (perSourceCount >= MAX_TILES_PER_DOWNLOAD) break
+                            if (perSourceCount >= MAX_TILES_PER_STYLE) break
                             jobs.add(source to MapTileIndex.getTileIndex(z, x, y))
                             perSourceCount++
                         }
-                        if (perSourceCount >= MAX_TILES_PER_DOWNLOAD) break
+                        if (perSourceCount >= MAX_TILES_PER_STYLE) break
                     }
-                    if (perSourceCount >= MAX_TILES_PER_DOWNLOAD) break
+                    if (perSourceCount >= MAX_TILES_PER_STYLE) break
                 }
             }
 

@@ -454,4 +454,191 @@ class CoreLogicUnitTest {
         assertEquals(true, defaultHud.layoutOf(com.trailcompanion.vn.core.model.HudWidgetId.SPEEDOMETER).visible)
         assertTrue(defaultHud.layoutOf(com.trailcompanion.vn.core.model.HudWidgetId.SPEEDOMETER).offsetYFraction >= 0.70f)
     }
+
+    @Test
+    fun roadSpeedLimitService_infersVnMotorcycleLimitsAndTerrainSlowdown() {
+        // 1. Quốc lộ đôi ngoài đô thị (maxspeed=80 cho ô tô -> tự kẹp trần 70 km/h cho xe máy theo TT 38/2024)
+        val overpassHighway = """
+            {"elements":[{"type":"way","tags":{"highway":"trunk","name":"Quốc lộ 1A","maxspeed":"80","oneway":"yes"}}]}
+        """.trimIndent()
+        val qlResult = com.trailcompanion.vn.routing.RoadSpeedLimitService.parseOverpassMotoSpeedLimit(overpassHighway)
+        assertTrue(qlResult != null)
+        assertEquals(70, qlResult!!.speedLimitKmh)
+
+        // 2. Đường khu dân cư không gắn maxspeed -> tự suy luận 50 km/h
+        val overpassUrban = """
+            {"elements":[{"type":"way","tags":{"highway":"residential","name":"Đường Trần Phú"}}]}
+        """.trimIndent()
+        val urbanResult = com.trailcompanion.vn.routing.RoadSpeedLimitService.parseOverpassMotoSpeedLimit(overpassUrban)
+        assertEquals(50, urbanResult!!.speedLimitKmh)
+
+        // 3. Đường đèo dốc ("Đèo Prenn") -> tự hạ 40 km/h
+        val overpassPass = """
+            {"elements":[{"type":"way","tags":{"highway":"primary","name":"Đèo Prenn"}}]}
+        """.trimIndent()
+        val passResult = com.trailcompanion.vn.routing.RoadSpeedLimitService.parseOverpassMotoSpeedLimit(overpassPass)
+        assertEquals(40, passResult!!.speedLimitKmh)
+
+        // 4. Offline địa hình: sắp tới khúc cua gắt trong 180m -> tự hạ từ 60 xuống 40 km/h
+        val sharpTurn = ObstacleAlert(
+            id = "turn-1",
+            type = ObstacleType.SHARP_TURN,
+            title = "Khúc cua gắt (105°)",
+            description = "",
+            point = GeoPoint3D(11.90, 108.44, 1200.0),
+            reportedBy = "Auto",
+            source = ObstacleSource.AUTO_PREDICTED_FROM_MAP
+        )
+        val terrainOverride = com.trailcompanion.vn.routing.RoadSpeedLimitService.applyTerrainSafetyOverride(
+            baseSpeedLimitKmh = 60,
+            upcomingObstacle = sharpTurn,
+            distanceToUpcomingMeters = 180.0
+        )
+        assertTrue(terrainOverride != null)
+        assertEquals(40, terrainOverride!!.speedLimitKmh)
+        assertTrue(terrainOverride.isTerrainSlowdown)
+    }
+
+    @Test
+    fun testReport02Fixes_durationFormatAndVisibleScreenOfflineBounds() {
+        // Smaller item: thời gian dài hiển thị theo giờ & phút thay vì "456 phút"
+        assertEquals("7g 36p", GeoMath.formatDurationMinutes(456))
+        assertEquals("7g36p", GeoMath.formatDurationMinutes(456, compact = true))
+        assertEquals("2 giờ", GeoMath.formatDurationMinutes(120))
+        assertEquals("45 phút", GeoMath.formatDurationMinutes(45))
+
+        // BUG-005 & BUG-025: Tạo vùng tải bản đồ offline theo khung màn hình & độ chi tiết Z11–17
+        val visible = com.trailcompanion.vn.core.model.MapVisibleBounds(
+            minLat = 11.88,
+            maxLat = 11.96,
+            minLon = 108.40,
+            maxLon = 108.48
+        )
+        val area = com.trailcompanion.vn.map.osmdroid.OfflineTileDownloader.boundsForVisibleScreen(
+            visible = visible,
+            detailLevel = com.trailcompanion.vn.core.model.OfflineDetailLevel.HIGH_DETAIL
+        )
+        assertEquals(17, area.maxZoom)
+        assertTrue(com.trailcompanion.vn.map.osmdroid.OfflineTileDownloader.estimateTileCount(area, 1) > 0)
+    }
+
+    @Test
+    fun dnTuningPacketParser_extractsFragmented53ByteFrameAndDecodesAllSensors() {
+        val frame = ByteArray(53)
+        frame[0] = 0xA1.toByte()
+        frame[52] = 0x5E.toByte()
+
+        frame[6] = 0x11
+        frame[7] = 0x94.toByte()
+
+        frame[1] = 128.toByte()
+        frame[47] = 0x00
+
+        frame[2] = 45
+        frame[3] = 110
+
+        frame[42] = 0x01
+        frame[43] = 0x00
+
+        frame[14] = 0x05
+        frame[15] = 0xDC.toByte()
+
+        val ignRaw = 967
+        frame[28] = ((ignRaw shr 8) and 0xFF).toByte()
+        frame[29] = (ignRaw and 0xFF).toByte()
+
+        frame[46] = 0x00
+        frame[50] = 0x01
+
+        val stream = byteArrayOf(0x00, 0xFF.toByte(), 0x12) + frame + byteArrayOf(0xA1.toByte(), 0x01)
+        val extracted = com.trailcompanion.vn.obd.DnTuningPacketParser.extractSensorFrames(stream)
+        assertEquals(1, extracted.frames.size)
+        assertEquals(2, extracted.remainingBuffer.size)
+
+        val parsed = com.trailcompanion.vn.obd.DnTuningPacketParser.parseSensorFrame(extracted.frames.first())
+        assertTrue(parsed != null)
+        assertEquals(4500, parsed!!.rpm)
+        assertEquals(2.5f, parsed.tpsVoltage, 0.02f)
+        assertTrue(parsed.tpsPercent in 50..56)
+        assertTrue(parsed.ectCelsius != null && parsed.ectCelsius!! > 60f)
+        assertTrue(parsed.iatCelsius != null && parsed.iatCelsius!! in 10f..60f)
+        assertEquals(13.8f, parsed.batteryVoltage, 0.1f)
+        assertEquals(3.0f, parsed.injectionMs, 0.02f)
+        assertEquals(20.0f, parsed.ignitionDeg, 0.2f)
+        assertEquals(1, parsed.mapMode)
+        assertEquals(1, parsed.flags)
+
+        val pollMap1 = com.trailcompanion.vn.obd.DnTuningPacketParser.buildReadOnlyPollCommand(1)
+        assertEquals(listOf(0x69, 0x01, 0x95, 0x6A, 0x05), pollMap1.map { it.toInt() and 0xFF })
+    }
+
+    @Test
+    fun vehicleAlertEvaluator_detectsOverheatLowChargingLowFuelAndLeanLoad() {
+        val cfg = com.trailcompanion.vn.obd.VehicleMonitorConfig(
+            ectWarningCelsius = 98,
+            ectCriticalCelsius = 106,
+            batteryLowVoltage = 12.0f,
+            tankCapacityLiters = 5.0f,
+            avgFuelLitersPer100Km = 2.5f,
+            fuelLowWarningPercent = 20
+        )
+
+        val fuel = com.trailcompanion.vn.obd.VehicleAlertEvaluator.computeFuelEstimate(
+            fuelTripKm = 185f,
+            config = cfg
+        )
+        assertTrue(fuel.remainingPercent <= 10)
+        assertTrue(fuel.remainingRangeKm <= 16)
+
+        val telemetry = com.trailcompanion.vn.obd.ObdVehicleTelemetry(
+            status = com.trailcompanion.vn.obd.ObdConnectionStatus.CONNECTED,
+            engineRpm = 5200,
+            coolantTempCelsius = 108,
+            coolantTempExact = 108.2f,
+            batteryVoltage = 11.6f,
+            throttlePercent = 55,
+            afrRatio = 15.6f,
+            fuelTripKm = 185f,
+            estimatedFuelRemainingPercent = fuel.remainingPercent,
+            estimatedFuelRemainingLiters = fuel.remainingLiters,
+            estimatedFuelRangeKm = fuel.remainingRangeKm
+        )
+
+        val alerts = com.trailcompanion.vn.obd.VehicleAlertEvaluator.evaluateAlerts(telemetry, cfg)
+        val codes = alerts.map { it.code }.toSet()
+        assertTrue("ECT_CRITICAL" in codes)
+        assertTrue("BAT_LOW_RUNNING" in codes)
+        assertTrue("FUEL_CRITICAL" in codes)
+        assertTrue("AFR_LEAN_LOAD" in codes)
+        assertEquals(com.trailcompanion.vn.obd.VehicleAlertSeverity.CRITICAL, alerts.first().severity)
+
+        val crfCfg = com.trailcompanion.vn.obd.VehicleMonitorConfig(
+            tankCapacityLiters = 11.7f,
+            injectorFlowCcPerMin = 200f,
+            injectorDeadTimeMs = 0.5f,
+            cylinderCount = 1
+        )
+        assertEquals(
+            0f,
+            com.trailcompanion.vn.obd.VehicleAlertEvaluator.computeInstantFuelFlowLitersPerHour(5000, 0f, 13.8f, crfCfg),
+            0.001f
+        )
+        assertEquals(
+            2.40f,
+            com.trailcompanion.vn.obd.VehicleAlertEvaluator.computeInstantFuelFlowLitersPerHour(6000, 4.5f, 13.8f, crfCfg),
+            0.05f
+        )
+        val calibrated = com.trailcompanion.vn.obd.VehicleAlertEvaluator.computeCalibratedInjectorFlow(200f, 6.0f, 7.2f)
+        assertEquals(240f, calibrated!!, 0.5f)
+
+        val rapidHeatTelemetry = com.trailcompanion.vn.obd.ObdVehicleTelemetry(
+            status = com.trailcompanion.vn.obd.ObdConnectionStatus.CONNECTED,
+            coolantTempExact = 92f,
+            ectRiseRateDegPer20s = 9.0f,
+            estimatedFuelRemainingPercent = 80,
+            estimatedFuelRangeKm = 200
+        )
+        val rapidAlerts = com.trailcompanion.vn.obd.VehicleAlertEvaluator.evaluateAlerts(rapidHeatTelemetry, crfCfg)
+        assertTrue(rapidAlerts.any { it.code == "ECT_RAPID_RISE" })
+    }
 }

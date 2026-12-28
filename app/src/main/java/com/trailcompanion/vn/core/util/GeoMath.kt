@@ -173,8 +173,8 @@ object GeoMath {
             return TripNavigationHint(
                 direction = ManeuverDirection.OFF_ROUTE,
                 distanceToManeuverMeters = offRouteDistanceMeters,
-                primaryInstructionVn = "Về tuyến (hướng $dirText)",
-                secondaryDetailVn = "Cách tuyến ${formatDistance(offRouteDistanceMeters)} • ${track.name}",
+                primaryInstructionVn = "Hướng $dirText về tuyến",
+                secondaryDetailVn = track.name,
                 routeForwardBearingDegrees = backBearing
             )
         }
@@ -699,6 +699,23 @@ object GeoMath {
             meters >= 10_000.0 -> String.format("%.1f km", meters / 1000.0)
             meters >= 1_000.0 -> String.format("%.2f km", meters / 1000.0)
             else -> "${meters.roundToInt()} m"
+        }
+    }
+
+    /**
+     * Định dạng thời gian dự kiến: >= 60 phút hiển thị dạng "7g 36p" thay vì "456 phút".
+     */
+    fun formatDurationMinutes(totalMinutes: Int, compact: Boolean = false): String {
+        val safe = max(0, totalMinutes)
+        if (safe < 60) {
+            return if (compact) "${safe}p" else "$safe phút"
+        }
+        val hours = safe / 60
+        val mins = safe % 60
+        return when {
+            mins == 0 -> if (compact) "${hours}g" else "$hours giờ"
+            compact -> "${hours}g${mins}p"
+            else -> "${hours}g ${mins}p"
         }
     }
 

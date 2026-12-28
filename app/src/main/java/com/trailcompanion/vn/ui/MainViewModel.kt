@@ -13,6 +13,7 @@ import com.trailcompanion.vn.core.model.DynamicTrailMap
 import com.trailcompanion.vn.core.model.GeoPoint3D
 import com.trailcompanion.vn.core.model.HudWidgetId
 import com.trailcompanion.vn.core.model.MapHudConfig
+import com.trailcompanion.vn.core.model.MapVisibleBounds
 import com.trailcompanion.vn.core.model.MotionSafetyState
 import com.trailcompanion.vn.core.model.ObstacleAlert
 import com.trailcompanion.vn.core.model.ObstacleSource
@@ -35,13 +36,19 @@ import com.trailcompanion.vn.map.contract.MapEngineKind
 import com.trailcompanion.vn.map.contract.OsmTileStyle
 import com.trailcompanion.vn.map.contract.RideMapRenderState
 import com.trailcompanion.vn.map.osmdroid.OfflineTileDownloader
+import com.trailcompanion.vn.obd.BleScannedDevice
+import com.trailcompanion.vn.obd.DnTuningBleObdModule
 import com.trailcompanion.vn.obd.ObdModuleContract
 import com.trailcompanion.vn.obd.ObdVehicleTelemetry
-import com.trailcompanion.vn.obd.PlaceholderObdModule
+import com.trailcompanion.vn.obd.VehicleFloatingWindowService
+import com.trailcompanion.vn.obd.VehicleMonitorConfig
+import com.trailcompanion.vn.obd.VehicleTelemetryHub
 import com.trailcompanion.vn.parser.GoogleDriveTrailImporter
 import com.trailcompanion.vn.parser.TrailFileParser
+import com.trailcompanion.vn.routing.AutoMotoSpeedLimitResult
 import com.trailcompanion.vn.routing.OfflineRoutingUnavailableException
 import com.trailcompanion.vn.routing.PlaceSearchAndRoutingService
+import com.trailcompanion.vn.routing.RoadSpeedLimitService
 import com.trailcompanion.vn.safety.EmergencyCallHelper
 import com.trailcompanion.vn.safety.GyroCrashDetector
 import com.trailcompanion.vn.safety.SystemHealthMonitor
@@ -72,7 +79,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val locationTracker = RideLocationTracker(appContext)
     val groupSyncManager = MqttGroupSyncManager(localDb, viewModelScope)
-    val obdModule: ObdModuleContract = PlaceholderObdModule()
+    val bleObdModule: DnTuningBleObdModule = VehicleTelemetryHub.getOrCreateModule(appContext)
+    val obdModule: ObdModuleContract = bleObdModule
+    private var lastFuelGpsPoint: GeoPoint3D? = null
 
     val systemHealthMonitor = SystemHealthMonitor(
         context = appContext,
@@ -118,6 +127,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val isBottomPanelExpanded: StateFlow<Boolean> = _isBottomPanelExpanded.asStateFlow()
 
+    private val _isBottomNavVisible = MutableStateFlow(
+        prefs.getBoolean(KEY_BOTTOM_NAV_VISIBLE, true)
+    )
+    val isBottomNavVisible: StateFlow<Boolean> = _isBottomNavVisible.asStateFlow()
+
     private val _isLandscapeMode = MutableStateFlow(false)
     val isLandscapeMode: StateFlow<Boolean> = _isLandscapeMode.asStateFlow()
 
@@ -125,16 +139,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val offlineCacheStatus: StateFlow<OfflineCacheStatus> = _offlineCacheStatus.asStateFlow()
     private var offlineDownloadJob: Job? = null
 
+    // Tự động nhận diện giới hạn tốc độ theo tuyến đường cho xe máy (OSM Overpass + cache khoảng cách)
+    private val _roadAutoSpeedLimit = MutableStateFlow<AutoMotoSpeedLimitResult?>(null)
+    private var lastAutoSpeedQueryPoint: GeoPoint3D? = null
+    private var lastAutoSpeedQueryMs: Long = 0L
+    private var autoSpeedQueryJob: Job? = null
+
     private val _obstacleVisibilityMode = MutableStateFlow(loadSavedObstacleMode())
     private val _dynamicAlertRadiusMeters = MutableStateFlow(loadSavedDynamicRadiusMeters())
 
     private val _followMyLocation = MutableStateFlow(false)
     private val _isTripNavigationActive = MutableStateFlow(false)
+    private val _isHeadingLockEnabled = MutableStateFlow(false)
     private val _tripStartToken = MutableStateFlow(0)
+    private val _fitRouteToken = MutableStateFlow(0)
     private val _recenterToken = MutableStateFlow(0)
     private val _zoomInToken = MutableStateFlow(0)
     private val _zoomOutToken = MutableStateFlow(0)
     private val _focusPointState = MutableStateFlow<Pair<GeoPoint3D?, Int>>(null to 0)
+
+    private val _visibleMapBounds = MutableStateFlow<MapVisibleBounds?>(null)
+    val visibleMapBounds: StateFlow<MapVisibleBounds?> = _visibleMapBounds.asStateFlow()
 
     private val _isImportingFromDrive = MutableStateFlow(false)
     val isImportingFromDrive: StateFlow<Boolean> = _isImportingFromDrive.asStateFlow()
@@ -164,6 +189,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val safetyState: StateFlow<MotionSafetyState> = crashDetector.safetyState
     val healthState: StateFlow<SystemHealthState> = systemHealthMonitor.healthState
     val obdState: StateFlow<ObdVehicleTelemetry> = obdModule.telemetryState
+    val vehicleConfig: StateFlow<VehicleMonitorConfig> = bleObdModule.config
+    val scannedBleDevices: StateFlow<List<BleScannedDevice>> = bleObdModule.scannedDevices
+    val isBleScanning: StateFlow<Boolean> = bleObdModule.isScanning
+    val isFloatingWindowActive: StateFlow<Boolean> = VehicleTelemetryHub.isFloatingWindowActive
 
     val allObstacles: StateFlow<List<ObstacleAlert>> = combine(
         _activeTrack,
@@ -191,8 +220,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private data class CameraControlState(
         val followMyLocation: Boolean,
         val isTripNavigationActive: Boolean,
+        val isHeadingLockEnabled: Boolean,
         val headingDegrees: Float,
         val tripStartToken: Int,
+        val fitRouteToken: Int,
         val recenterToken: Int,
         val zoomInToken: Int,
         val zoomOutToken: Int,
@@ -212,12 +243,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, 0f)
 
+    private data class TripHeadingControl(
+        val tripActive: Boolean,
+        val headingLock: Boolean,
+        val heading: Float,
+        val tripStartTok: Int,
+        val fitRouteTok: Int
+    )
+
     private val tripNavControlState = combine(
         _isTripNavigationActive,
+        _isHeadingLockEnabled,
         effectiveHeadingDegrees,
-        _tripStartToken
-    ) { active, heading, startTok ->
-        Triple(active, heading, startTok)
+        _tripStartToken,
+        _fitRouteToken
+    ) { active, headingLock, heading, startTok, fitTok ->
+        TripHeadingControl(active, headingLock, heading, startTok, fitTok)
     }
 
     private val cameraControlState = combine(
@@ -226,12 +267,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _recenterToken,
         combine(_zoomInToken, _zoomOutToken) { zin, zout -> zin to zout },
         _focusPointState
-    ) { follow, (tripActive, heading, tripStartTok), recenter, (zoomIn, zoomOut), (focusPt, focusTok) ->
+    ) { follow, nav, recenter, (zoomIn, zoomOut), (focusPt, focusTok) ->
         CameraControlState(
             followMyLocation = follow,
-            isTripNavigationActive = tripActive,
-            headingDegrees = heading,
-            tripStartToken = tripStartTok,
+            isTripNavigationActive = nav.tripActive,
+            isHeadingLockEnabled = nav.headingLock,
+            headingDegrees = nav.heading,
+            tripStartToken = nav.tripStartTok,
+            fitRouteToken = nav.fitRouteTok,
             recenterToken = recenter,
             zoomInToken = zoomIn,
             zoomOutToken = zoomOut,
@@ -281,8 +324,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             photoRecords = photos,
             followMyLocation = cam.followMyLocation,
             isTripNavigationActive = cam.isTripNavigationActive,
+            isHeadingLockEnabled = cam.isHeadingLockEnabled,
             headingDegrees = cam.headingDegrees,
             tripStartRequestToken = cam.tripStartToken,
+            fitRouteRequestToken = cam.fitRouteToken,
             recenterRequestToken = cam.recenterToken,
             zoomInRequestToken = cam.zoomInToken,
             zoomOutRequestToken = cam.zoomOutToken,
@@ -324,13 +369,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _savedDynamicMaps.value = savedMaps
             refreshOfflineCacheSizeInternal()
 
-            // BUG-004: Luôn ưu tiên khôi phục đúng tuyến & bản đồ người dùng đã mở gần nhất!
-            // Chỉ nạp cung mẫu Đèo Prenn khi người dùng chưa có bất kỳ bản đồ nào trong thư viện.
+            // BUG-004 + Smaller item: Luôn khôi phục đúng tuyến cuối cùng (kể cả khi người dùng chủ động chọn cung mẫu)
             if (_activeTrack.value == null) {
                 val lastMapId = prefs.getString(KEY_LAST_ACTIVE_MAP_ID, null)
                 val lastRouteIdx = prefs.getInt(KEY_LAST_SELECTED_ROUTE_INDEX, 0)
-                val restoredMap = lastMapId?.let { id -> savedMaps.firstOrNull { it.id == id } }
-                    ?: savedMaps.firstOrNull()
+                val restoredMap = when (lastMapId) {
+                    SAMPLE_DALAT_MAP_KEY -> null
+                    null -> savedMaps.firstOrNull()
+                    else -> savedMaps.firstOrNull { it.id == lastMapId } ?: savedMaps.firstOrNull()
+                }
 
                 if (restoredMap != null && restoredMap.routes.isNotEmpty()) {
                     applyDynamicTrailMap(
@@ -426,9 +473,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setMapButtonScale(scale: Float) {
+        val clamped = scale.coerceIn(MapHudConfig.MIN_BUTTON_SCALE, MapHudConfig.MAX_BUTTON_SCALE)
+        _hudConfig.update { current ->
+            current.copy(mapButtonScale = clamped).also(::persistHudConfig)
+        }
+    }
+
+    fun setMapButtonOpacity(opacity: Float) {
+        val clamped = opacity.coerceIn(MapHudConfig.MIN_BUTTON_OPACITY, MapHudConfig.MAX_BUTTON_OPACITY)
+        _hudConfig.update { current ->
+            current.copy(mapButtonOpacity = clamped).also(::persistHudConfig)
+        }
+    }
+
+    fun updateVisibleMapBounds(bounds: MapVisibleBounds) {
+        _visibleMapBounds.value = bounds
+    }
+
     fun setBottomPanelExpanded(expanded: Boolean) {
         _isBottomPanelExpanded.value = expanded
         prefs.edit().putBoolean(KEY_BOTTOM_PANEL_EXPANDED, expanded).apply()
+    }
+
+    fun setBottomNavVisible(visible: Boolean) {
+        _isBottomNavVisible.value = visible
+        prefs.edit().putBoolean(KEY_BOTTOM_NAV_VISIBLE, visible).apply()
     }
 
     fun toggleLandscapeMode() {
@@ -527,14 +597,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setSpeedLimitKmh(limitKmh: Int) {
         val clamped = limitKmh.coerceIn(30, 120)
         _hudConfig.update { current ->
-            current.copy(speedLimitKmh = clamped).also(::persistHudConfig)
+            current.copy(
+                speedLimitKmh = clamped,
+                autoSpeedLimitEnabled = false
+            ).also(::persistHudConfig)
         }
-        showMessage("Giới hạn báo động tốc độ: $clamped km/h")
+        showMessage("Giới hạn tốc độ chỉnh tay: $clamped km/h (bật lại AUTO trong Tùy biến HUD)")
+    }
+
+    fun setAutoSpeedLimitEnabled(enabled: Boolean) {
+        _hudConfig.update { current ->
+            current.copy(autoSpeedLimitEnabled = enabled).also(::persistHudConfig)
+        }
+        if (enabled) {
+            lastAutoSpeedQueryPoint = null
+            lastAutoSpeedQueryMs = 0L
+            locationTracker.latestReading.value?.point?.let { maybeRefreshAutoRoadSpeedLimit(it, force = true) }
+            showMessage("Đã bật Tự động nhảy tốc độ báo động theo tuyến đường (Xe máy)")
+        } else {
+            showMessage("Đã chuyển sang chỉnh tay giới hạn tốc độ (${_hudConfig.value.speedLimitKmh} km/h)")
+        }
     }
 
     fun cycleVnSpeedLimitPreset() {
         val presets = VnMotoSpeedPreset.entries.map { it.speedKmh }
-        val current = _hudConfig.value.speedLimitKmh
+        val current = if (_hudConfig.value.autoSpeedLimitEnabled && _rideProgress.value.autoSpeedLimitKmh != null) {
+            _rideProgress.value.autoSpeedLimitKmh!!
+        } else {
+            _hudConfig.value.speedLimitKmh
+        }
         val next = presets.firstOrNull { it > current } ?: presets.first()
         setSpeedLimitKmh(next)
     }
@@ -550,12 +641,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             widgets = MapHudConfig.defaultWidgets(),
             isEditLayoutMode = false,
             showTopHeaderBar = true,
+            autoSpeedLimitEnabled = true,
             speedLimitKmh = 60,
-            speedAlertSoundEnabled = true
+            speedAlertSoundEnabled = true,
+            mapButtonScale = 1.0f,
+            mapButtonOpacity = 0.72f
         )
         _hudConfig.value = reset
         persistHudConfig(reset)
         showMessage("Đã đặt lại bố cục HUD gọn gàng mặc định!")
+    }
+
+    private fun maybeRefreshAutoRoadSpeedLimit(point: GeoPoint3D, force: Boolean = false) {
+        if (!_hudConfig.value.autoSpeedLimitEnabled) return
+        if (!healthState.value.hasNetworkConnection) return
+        val now = System.currentTimeMillis()
+        val prevPt = lastAutoSpeedQueryPoint
+        val movedMeters = prevPt?.let { GeoMath.distanceMeters(it, point) } ?: Double.MAX_VALUE
+        if (!force && movedMeters < 220.0 && (now - lastAutoSpeedQueryMs) < 18_000L) return
+        if (autoSpeedQueryJob?.isActive == true) return
+
+        lastAutoSpeedQueryPoint = point
+        lastAutoSpeedQueryMs = now
+        autoSpeedQueryJob = viewModelScope.launch {
+            RoadSpeedLimitService.fetchMotoSpeedLimitForLocation(point)
+                .onSuccess { result ->
+                    if (result != null) {
+                        _roadAutoSpeedLimit.value = result
+                    }
+                }
+        }
     }
 
     private fun observeGpsUpdates() {
@@ -563,11 +678,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             locationTracker.latestReading.collect { reading ->
                 if (reading != null) {
                     crashDetector.updateCurrentSpeedKmh(reading.speedKmh)
+                    val prev = lastFuelGpsPoint
+                    val deltaMeters = if (prev != null) {
+                        GeoMath.distanceMeters(prev, reading.point)
+                    } else {
+                        0.0
+                    }
+                    lastFuelGpsPoint = reading.point
+                    // Cập nhật tốc độ & quãng đường tiêu thụ xăng cục bộ (KHÔNG gửi dữ liệu ECU lên nhóm)
+                    bleObdModule.onGpsRideUpdate(reading.speedKmh, deltaMeters)
+
                     groupSyncManager.publishMyLocation(
                         point = reading.point,
                         speedKmh = reading.speedKmh,
                         batteryPercent = healthState.value.batteryPercent
                     )
+                    maybeRefreshAutoRoadSpeedLimit(reading.point)
                 }
             }
         }
@@ -576,14 +702,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun observeRideProgressUpdates() {
         viewModelScope.launch {
             combine(
-                locationTracker.latestReading,
-                _activeTrack,
-                visibleObstacles,
-                _obstacleVisibilityMode,
-                _dynamicAlertRadiusMeters
-            ) { reading, track, obsForDisplay, mode, radiusMeters ->
+                combine(
+                    locationTracker.latestReading,
+                    _activeTrack,
+                    visibleObstacles
+                ) { reading, track, obs -> Triple(reading, track, obs) },
+                combine(
+                    _obstacleVisibilityMode,
+                    _dynamicAlertRadiusMeters,
+                    _roadAutoSpeedLimit
+                ) { mode, radius, roadAuto -> Triple(mode, radius, roadAuto) },
+                _hudConfig
+            ) { (reading, track, obsForDisplay), (mode, radiusMeters, roadAuto), hud ->
                 val currentPt = reading?.point ?: track?.points?.firstOrNull()
-                if (currentPt == null) {
+                val baseStats = if (currentPt == null) {
                     RideProgressStats()
                 } else {
                     val alertRadius = if (mode == ObstacleVisibilityMode.DYNAMIC_NEARBY) {
@@ -597,6 +729,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         track = track,
                         allObstacles = obsForDisplay,
                         upcomingAlertRadiusMeters = alertRadius
+                    )
+                }
+
+                if (!hud.autoSpeedLimitEnabled) {
+                    baseStats
+                } else {
+                    val baseLimit = roadAuto?.speedLimitKmh ?: hud.speedLimitKmh
+                    val terrainOverride = RoadSpeedLimitService.applyTerrainSafetyOverride(
+                        baseSpeedLimitKmh = baseLimit,
+                        upcomingObstacle = baseStats.nearestUpcomingObstacle,
+                        distanceToUpcomingMeters = baseStats.distanceToUpcomingObstacleMeters
+                    )
+                    val resolved = terrainOverride ?: roadAuto
+                    baseStats.copy(
+                        autoSpeedLimitKmh = resolved?.speedLimitKmh ?: hud.speedLimitKmh,
+                        autoSpeedLimitNoteVn = resolved?.sourceNoteVn ?: "Tự động theo tuyến đường (mặc định ${hud.speedLimitKmh} km/h)",
+                        isTerrainSpeedSlowdown = terrainOverride != null
                     )
                 }
             }.collect { stats ->
@@ -627,15 +776,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         saveOffline: Boolean,
         autoPromptIfMultiRoute: Boolean,
         initialRouteIndex: Int = 0,
-        persistAsLastActive: Boolean = true
+        persistAsLastActive: Boolean = true,
+        clearPlannedStops: Boolean = true,
+        forceFitBounds: Boolean = false
     ) {
         val safeIndex = initialRouteIndex.coerceIn(0, (map.routes.size - 1).coerceAtLeast(0))
         val activeRoute = map.routes.getOrNull(safeIndex) ?: return
+        // BUG-024: Xóa ghim Điểm đầu/Đích của tuyến lập trước đó khi nạp một bản đồ khác
+        if (clearPlannedStops) {
+            _routePlannerState.update {
+                it.copy(
+                    start = null,
+                    intermediates = emptyList(),
+                    destination = null,
+                    isPickingOnMap = false,
+                    canDrawOfflineStraightLine = false
+                )
+            }
+        }
         _activeDynamicMap.value = map
         _selectedRouteIndex.value = safeIndex
         _showAllMapRoutesOverview.value = map.routes.size > 1 && autoPromptIfMultiRoute
         _activeTrack.value = activeRoute
         _followMyLocation.value = false
+        if (forceFitBounds) {
+            _fitRouteToken.update { it + 1 }
+        }
 
         if (roomState.value.isDemoBuddiesEnabled) {
             groupSyncManager.setDemoBuddiesEnabled(true, activeRoute)
@@ -854,8 +1020,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 applyDynamicTrailMap(
                     map = sampleMap,
                     saveOffline = false,
-                    autoPromptIfMultiRoute = false
+                    autoPromptIfMultiRoute = false,
+                    persistAsLastActive = false,
+                    clearPlannedStops = true,
+                    forceFitBounds = true
                 )
+                persistLastActiveRoute(SAMPLE_DALAT_MAP_KEY, 0)
                 showMessage("Đã nạp cung mẫu Đèo Prenn - Đà Lạt")
             }
         }
@@ -1145,7 +1315,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     applyDynamicTrailMap(
                         map = dynamicMap,
                         saveOffline = true,
-                        autoPromptIfMultiRoute = false
+                        autoPromptIfMultiRoute = false,
+                        clearPlannedStops = false,
+                        forceFitBounds = true
                     )
                     _routePlannerState.update {
                         it.copy(
@@ -1229,6 +1401,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * BUG-002 & BUG-023: Nút La bàn / Khóa hướng xoay độc lập (dùng được cả khi không bấm Bắt đầu):
+     * - Bật -> khóa bản đồ xoay mượt theo hướng đi tới (GPS bearing + la bàn) và bám tâm.
+     * - Tắt -> tắt khóa xoay và trả bản đồ thẳng về hướng Bắc (0°).
+     */
+    fun toggleHeadingLock() {
+        val next = !_isHeadingLockEnabled.value
+        _isHeadingLockEnabled.value = next
+        if (next) {
+            locationTracker.startTracking()
+            _followMyLocation.value = true
+            _recenterToken.update { it + 1 }
+            showMessage("Đã bật Khóa xoay theo hướng di chuyển")
+        } else {
+            showMessage("Đã tắt khóa xoay — trả bản đồ về hướng Bắc")
+        }
+    }
+
+    /**
      * Bắt đầu chế độ dẫn đường Trip kiểu Google Maps:
      * - Khóa bám theo vị trí hiện tại, bật GPS tần suất cao và xoay bản đồ theo hướng đi tới.
      * - Tự động thoát chế độ xem tổng quan nhiều tuyến để tập trung dẫn đường rõ nét.
@@ -1240,6 +1430,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _showAllMapRoutesOverview.value = false
         }
         _isTripNavigationActive.value = true
+        _isHeadingLockEnabled.value = true
         _followMyLocation.value = true
         _tripStartToken.update { it + 1 }
         _recenterToken.update { it + 1 }
@@ -1247,13 +1438,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Dừng chế độ dẫn đường Trip, trả bản đồ về hướng Bắc và đưa GPS về chế độ tiết kiệm pin.
+     * Dừng chế độ dẫn đường Trip, tắt khóa xoay để trả bản đồ thẳng về hướng Bắc và đưa GPS về tiết kiệm pin.
      */
     fun stopTripNavigation() {
         if (!_isTripNavigationActive.value) return
         _isTripNavigationActive.value = false
+        _isHeadingLockEnabled.value = false
         locationTracker.setHighFrequencyNavigationMode(false)
-        showMessage("Đã kết thúc chế độ dẫn đường")
+        showMessage("Đã kết thúc chế độ dẫn đường — bản đồ về hướng Bắc")
     }
 
     fun generateAndJoinNewRoom(displayName: String, roomPin: String) {
@@ -1383,6 +1575,77 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         EmergencyCallHelper.placeEmergencyCall(appContext, phoneNumber)
     }
 
+    fun startObdBleScan() {
+        bleObdModule.startBleScan()
+            .onSuccess { showMessage("Đang dò cục OBD Bluetooth BLE (10 giây)...") }
+            .onFailure { err -> showMessage(err.localizedMessage ?: "Không thể quét Bluetooth BLE") }
+    }
+
+    fun connectObdDevice(device: BleScannedDevice) {
+        bleObdModule.connectToMac(device.macAddress, device.name)
+            .onSuccess { showMessage("Đang kết nối tới ${device.name}...") }
+            .onFailure { err -> showMessage(err.localizedMessage ?: "Kết nối BLE thất bại") }
+    }
+
+    fun reconnectLastObdDevice() {
+        val mac = obdState.value.adapterMac
+        if (mac.isNullOrBlank()) {
+            startObdBleScan()
+            return
+        }
+        bleObdModule.connectToMac(mac, obdState.value.adapterName)
+            .onSuccess { showMessage("Đang kết nối lại ${obdState.value.adapterName}...") }
+            .onFailure { err -> showMessage(err.localizedMessage ?: "Không thể kết nối lại") }
+    }
+
+    fun disconnectObd() {
+        bleObdModule.disconnect()
+        showMessage("Đã ngắt kết nối OBD xe")
+    }
+
+    fun toggleObdDemoMode(enable: Boolean) {
+        if (enable) {
+            bleObdModule.startDemoSimulation()
+            showMessage("Đã bật chế độ mô phỏng thông số ECU xe")
+        } else {
+            bleObdModule.stopDemoSimulation()
+            showMessage("Đã tắt chế độ mô phỏng ECU")
+        }
+    }
+
+    fun resetFuelTankFull() {
+        bleObdModule.resetFuelTankFull()
+        showMessage("Đã đặt lại bình xăng 100% (Trip 0.0 km)")
+    }
+
+    fun calibrateFuelRefuel(actualLitersPumped: Float) {
+        val resultMsg = bleObdModule.refuelFullAndCalibrate(actualLitersPumped)
+        showMessage(resultMsg)
+    }
+
+    fun resetVehiclePeaks() {
+        bleObdModule.resetSessionPeaks()
+        showMessage("Đã xóa các mức đỉnh RPM / Nhiệt độ / Điện áp")
+    }
+
+    fun updateVehicleConfig(transform: (VehicleMonitorConfig) -> VehicleMonitorConfig) {
+        bleObdModule.updateConfig(transform)
+    }
+
+    fun setFloatingWindowEnabled(enable: Boolean) {
+        if (enable) {
+            val started = VehicleFloatingWindowService.start(appContext)
+            if (started) {
+                showMessage("Đã bật Cửa sổ nổi Thông số xe (kéo thả tự do trên màn hình)")
+            } else {
+                showMessage("Cần cấp quyền 'Hiển thị trên ứng dụng khác' để mở Cửa sổ nổi")
+            }
+        } else {
+            VehicleFloatingWindowService.stop(appContext)
+            showMessage("Đã tắt Cửa sổ nổi Thông số xe")
+        }
+    }
+
     fun clearBanner() {
         _toastBanner.value = null
     }
@@ -1407,9 +1670,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_HUD_SCHEMA_VERSION = "map_hud_schema_version"
         private const val CURRENT_HUD_SCHEMA_VERSION = 2
         private const val KEY_LAST_ACTIVE_MAP_ID = "last_active_dynamic_map_id"
+        private const val SAMPLE_DALAT_MAP_KEY = "__sample_dalat_prenn__"
         private const val KEY_LAST_SELECTED_ROUTE_INDEX = "last_selected_route_index"
         private const val KEY_TILE_STYLE = "selected_osm_tile_style"
         private const val KEY_BOTTOM_PANEL_EXPANDED = "bottom_panel_expanded"
+        private const val KEY_BOTTOM_NAV_VISIBLE = "bottom_nav_visible"
         const val DEFAULT_DYNAMIC_RADIUS_METERS = 1_000
         val ALLOWED_DYNAMIC_RADII_METERS = listOf(300, 500, 1_000, 2_000)
     }

@@ -256,7 +256,10 @@ data class RideProgressStats(
     val isOffRoute: Boolean = false,
     val nearestUpcomingObstacle: ObstacleAlert? = null,
     val distanceToUpcomingObstacleMeters: Double? = null,
-    val tripNavigationHint: TripNavigationHint? = null
+    val tripNavigationHint: TripNavigationHint? = null,
+    val autoSpeedLimitKmh: Int? = null,
+    val autoSpeedLimitNoteVn: String = "",
+    val isTerrainSpeedSlowdown: Boolean = false
 )
 
 /**
@@ -426,6 +429,29 @@ data class HudWidgetLayout(
 )
 
 /**
+ * Mức độ chi tiết khi tải bản đồ Offline (BUG-025 & BUG-005).
+ */
+enum class OfflineDetailLevel(
+    val titleVn: String,
+    val maxZoom: Int,
+    val subtitleVn: String
+) {
+    STANDARD("Tiêu chuẩn (Z11–15)", 15, "Nhẹ dung lượng, xem tổng quan tuyến"),
+    RIDING("Chi tiết chạy xe (Z11–16)", 16, "Đọc rõ tên đường chính & giao lộ"),
+    HIGH_DETAIL("Siêu nét (Z11–17)", 17, "Đọc rõ đường nhỏ/hẻm khi zoom sát")
+}
+
+/**
+ * Khung tọa độ đang hiển thị trên bản đồ để người dùng tự chọn bất kỳ khu vực nào tải offline (BUG-005).
+ */
+data class MapVisibleBounds(
+    val minLat: Double,
+    val maxLat: Double,
+    val minLon: Double,
+    val maxLon: Double
+)
+
+/**
  * Trạng thái tải & lưu trữ bản đồ Offline (SUG-002 / BUG-005).
  */
 data class OfflineCacheStatus(
@@ -441,8 +467,11 @@ data class MapHudConfig(
     val widgets: Map<String, HudWidgetLayout> = defaultWidgets(),
     val isEditLayoutMode: Boolean = false,
     val showTopHeaderBar: Boolean = true,
+    val autoSpeedLimitEnabled: Boolean = true,
     val speedLimitKmh: Int = 60,
-    val speedAlertSoundEnabled: Boolean = true
+    val speedAlertSoundEnabled: Boolean = true,
+    val mapButtonScale: Float = 1.0f,
+    val mapButtonOpacity: Float = 0.72f
 ) {
     fun layoutOf(id: HudWidgetId): HudWidgetLayout =
         widgets[id.name] ?: defaultWidgets().getValue(id.name)
@@ -450,6 +479,10 @@ data class MapHudConfig(
     companion object {
         const val MIN_SCALE = 0.70f
         const val MAX_SCALE = 1.80f
+        const val MIN_BUTTON_SCALE = 0.70f
+        const val MAX_BUTTON_SCALE = 1.25f
+        const val MIN_BUTTON_OPACITY = 0.45f
+        const val MAX_BUTTON_OPACITY = 1.0f
 
         /**
          * Bố cục mặc định gọn thoáng tối đa (BUG-001):

@@ -121,10 +121,15 @@ fun ElevationProfileCard(
                         "${progress.currentSpeedKmh.roundToInt()} km/h • Về tuyến ${GeoMath.formatDistance(progress.offRouteDistanceMeters)}$dirStr"
                     } else {
                         val remainText = if (track != null) GeoMath.formatDistance(progress.remainingDistanceMeters) else "--"
-                        val etaText = if (track != null) {
-                            if (isTripNavigationActive) "${progress.estimatedMinutesRemaining}p • Đến $etaClockText" else "${progress.estimatedMinutesRemaining}p"
+                        val durationText = if (track != null) {
+                            GeoMath.formatDurationMinutes(progress.estimatedMinutesRemaining, compact = true)
                         } else {
                             "--"
+                        }
+                        val etaText = if (track != null && isTripNavigationActive) {
+                            "$durationText • Đến $etaClockText"
+                        } else {
+                            durationText
                         }
                         "${progress.currentSpeedKmh.roundToInt()} km/h • ${progress.currentAltitudeMeters.roundToInt()}m • Còn $remainText ($etaText)"
                     }
@@ -194,7 +199,7 @@ fun ElevationProfileCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-            } else if (progress.isOffRoute) {
+            } else if (progress.isOffRoute && !isTripNavigationActive) {
                 Spacer(modifier = Modifier.height(4.dp))
                 val dirLabel = progress.offRouteBearingDegrees?.let {
                     " • hướng ${GeoMath.compassCardinalVn(it)}"
@@ -248,7 +253,7 @@ fun ElevationProfileCard(
                         )
                         StatItem(
                             label = if (isTripNavigationActive) "Đến lúc $etaClockText" else "Dự kiến",
-                            value = if (track != null) "${progress.estimatedMinutesRemaining} phút" else "--",
+                            value = if (track != null) GeoMath.formatDurationMinutes(progress.estimatedMinutesRemaining) else "--",
                             valueColor = if (isTripNavigationActive) Color(0xFF4ADE80) else Color(0xFFF8FAFC)
                         )
                     }

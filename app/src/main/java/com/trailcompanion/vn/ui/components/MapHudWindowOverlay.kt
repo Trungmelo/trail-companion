@@ -119,7 +119,12 @@ fun MapHudFloatingCanvas(
     modifier: Modifier = Modifier
 ) {
     val speedKmh = rideProgress.currentSpeedKmh.roundToInt()
-    val speedLimit = hudConfig.speedLimitKmh
+    val isAutoSpeedActive = hudConfig.autoSpeedLimitEnabled
+    val speedLimit = if (isAutoSpeedActive && rideProgress.autoSpeedLimitKmh != null) {
+        rideProgress.autoSpeedLimitKmh
+    } else {
+        hudConfig.speedLimitKmh
+    }
     val isOverSpeed = speedKmh > speedLimit
     val isNearLimit = !isOverSpeed && speedKmh >= (speedLimit - 5).coerceAtLeast(10)
 
@@ -316,6 +321,8 @@ fun MapHudFloatingCanvas(
                     speedLimitKmh = speedLimit,
                     isOverSpeed = isOverSpeed,
                     isNearLimit = isNearLimit,
+                    isAutoSpeedActive = isAutoSpeedActive,
+                    isTerrainSlowdown = rideProgress.isTerrainSpeedSlowdown,
                     onTapLimitSign = onCycleSpeedLimit
                 )
             }
@@ -329,6 +336,8 @@ private fun VietnamMotoSpeedometerCard(
     speedLimitKmh: Int,
     isOverSpeed: Boolean,
     isNearLimit: Boolean,
+    isAutoSpeedActive: Boolean,
+    isTerrainSlowdown: Boolean,
     onTapLimitSign: () -> Unit
 ) {
     var flashToggle by remember { mutableStateOf(false) }
@@ -385,21 +394,35 @@ private fun VietnamMotoSpeedometerCard(
                 )
             }
 
-            // Biển tròn giới hạn tốc độ kiểu Việt Nam (bấm 1 chạm đổi nhanh 40 -> 50 -> 60 -> 70 km/h)
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .background(Color.White, CircleShape)
-                    .border(3.5.dp, Color(0xFFDC2626), CircleShape)
-                    .clickable(onClick = onTapLimitSign),
-                contentAlignment = Alignment.Center
+            // Biển tròn giới hạn tốc độ kiểu Việt Nam (bấm 1 chạm đổi nhanh tay 40 -> 50 -> 60 -> 70 km/h)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Text(
-                    text = "$speedLimitKmh",
-                    color = Color(0xFF0F172A),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .background(Color.White, CircleShape)
+                        .border(3.5.dp, Color(0xFFDC2626), CircleShape)
+                        .clickable(onClick = onTapLimitSign),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "$speedLimitKmh",
+                        color = Color(0xFF0F172A),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+                if (isAutoSpeedActive) {
+                    Text(
+                        text = if (isTerrainSlowdown) "ĐÈO/CUA" else "AUTO",
+                        color = if (isTerrainSlowdown) Color(0xFFFDE047) else Color(0xFF4ADE80),
+                        fontSize = 7.5.sp,
+                        fontWeight = FontWeight.Black,
+                        lineHeight = 8.sp
+                    )
+                }
             }
         }
     }
@@ -552,9 +575,14 @@ private fun DraggableResizableHudSlot(
 @Composable
 fun HudWindowManagerDialog(
     hudConfig: MapHudConfig,
+    autoSpeedNoteVn: String = "",
+    activeAutoSpeedLimitKmh: Int? = null,
     onDismiss: () -> Unit,
     onToggleEditLayoutMode: (Boolean) -> Unit,
     onToggleShowTopHeaderBar: (Boolean) -> Unit,
+    onToggleAutoSpeedLimit: (Boolean) -> Unit,
+    onSetMapButtonScale: (Float) -> Unit,
+    onSetMapButtonOpacity: (Float) -> Unit,
     onToggleWidgetVisible: (HudWidgetId, Boolean) -> Unit,
     onScaleWidget: (HudWidgetId, Float) -> Unit,
     onSetSpeedLimitKmh: (Int) -> Unit,
@@ -694,6 +722,58 @@ fun HudWindowManagerDialog(
                         }
                     }
 
+                    // 1c. Chỉnh kích thước & độ trong suốt các nút điều khiển bản đồ (BUG-021)
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Nút điều khiển bản đồ (Cỡ & Độ mờ)",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Cỡ nút: ${(hudConfig.mapButtonScale * 100).roundToInt()}%",
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.width(86.dp)
+                                )
+                                Slider(
+                                    value = hudConfig.mapButtonScale,
+                                    onValueChange = onSetMapButtonScale,
+                                    valueRange = MapHudConfig.MIN_BUTTON_SCALE..MapHudConfig.MAX_BUTTON_SCALE,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Độ rõ: ${(hudConfig.mapButtonOpacity * 100).roundToInt()}%",
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.width(86.dp)
+                                )
+                                Slider(
+                                    value = hudConfig.mapButtonOpacity,
+                                    onValueChange = onSetMapButtonOpacity,
+                                    valueRange = MapHudConfig.MIN_BUTTON_OPACITY..MapHudConfig.MAX_BUTTON_OPACITY,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
                     // 2. Cấu hình Báo động tốc độ xe máy tại Việt Nam
                     Card(
                         shape = RoundedCornerShape(12.dp),
@@ -718,16 +798,52 @@ fun HudWindowManagerDialog(
                                     fontSize = 13.sp,
                                     modifier = Modifier.weight(1f)
                                 )
+                                val displayLimit = if (hudConfig.autoSpeedLimitEnabled && activeAutoSpeedLimitKmh != null) {
+                                    activeAutoSpeedLimitKmh
+                                } else {
+                                    hudConfig.speedLimitKmh
+                                }
                                 Text(
-                                    text = "${hudConfig.speedLimitKmh} km/h",
-                                    color = Color(0xFFFACC15),
+                                    text = if (hudConfig.autoSpeedLimitEnabled) "AUTO $displayLimit km/h" else "$displayLimit km/h",
+                                    color = if (hudConfig.autoSpeedLimitEnabled) Color(0xFF4ADE80) else Color(0xFFFACC15),
                                     fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 14.sp
+                                    fontSize = 13.sp
+                                )
+                            }
+
+                            // Công tắc Tự động nhảy giới hạn tốc độ theo tuyến đường cho xe máy VN
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF0F172A), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Tự động nhảy theo tuyến đường (Xe máy)",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = if (hudConfig.autoSpeedLimitEnabled && autoSpeedNoteVn.isNotBlank()) {
+                                            "$autoSpeedNoteVn • Luôn ưu tiên biển báo thực tế"
+                                        } else {
+                                            "Tự đổi 40/50/60/70 km/h theo Quốc lộ, Nội đô & hạ 40 km/h trước cua gắt"
+                                        },
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                Switch(
+                                    checked = hudConfig.autoSpeedLimitEnabled,
+                                    onCheckedChange = onToggleAutoSpeedLimit
                                 )
                             }
 
                             Text(
-                                text = "Chọn nhanh theo quy định tốc độ tối đa xe máy (TT 38/2024/TT-BGTVT) hoặc chỉnh tay:",
+                                text = "Hoặc bấm chọn tay theo Thông tư 38/2024/TT-BGTVT (chạm sẽ chuyển sang chỉnh tay):",
                                 color = Color(0xFF94A3B8),
                                 fontSize = 11.sp
                             )

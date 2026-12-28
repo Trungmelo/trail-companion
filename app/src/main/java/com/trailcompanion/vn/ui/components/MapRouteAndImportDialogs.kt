@@ -1,11 +1,15 @@
 package com.trailcompanion.vn.ui.components
 
+import android.content.Context
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -58,6 +62,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,6 +72,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,7 +82,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.trailcompanion.vn.core.model.DynamicTrailMap
 import com.trailcompanion.vn.core.model.GeoPoint3D
+import com.trailcompanion.vn.core.model.MapVisibleBounds
 import com.trailcompanion.vn.core.model.OfflineCacheStatus
+import com.trailcompanion.vn.core.model.OfflineDetailLevel
 import com.trailcompanion.vn.core.model.PlaceSearchResult
 import com.trailcompanion.vn.core.model.RoutePickTarget
 import com.trailcompanion.vn.core.model.RoutePlannerState
@@ -550,10 +558,25 @@ fun RoutePlannerDialog(
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    val hideKeyboardAndSearch = {
+    val dialogView = LocalView.current
+
+    // BUG-012: Dùng trực tiếp InputMethodManager trên Window token của chính Dialog
+    // để đảm bảo bàn phím luôn đóng triệt để trên Android 12+ (tránh lỗi Dialog khác Window của Activity)
+    val dismissDialogKeyboard = {
+        focusManager.clearFocus(force = true)
         keyboardController?.hide()
-        focusManager.clearFocus()
+        val imm = dialogView.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(dialogView.windowToken, 0)
+    }
+    val hideKeyboardAndSearch = {
+        dismissDialogKeyboard()
         onRunSearch()
+    }
+
+    LaunchedEffect(state.searchResults) {
+        if (state.searchResults.isNotEmpty()) {
+            dismissDialogKeyboard()
+        }
     }
     Dialog(
         onDismissRequest = { if (!state.isBuildingRoute) onDismiss() },
@@ -850,8 +873,7 @@ fun RoutePlannerDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        keyboardController?.hide()
-                                        focusManager.clearFocus()
+                                        dismissDialogKeyboard()
                                         onSelectSearchResult(place)
                                     },
                                 shape = RoundedCornerShape(10.dp),
@@ -901,8 +923,7 @@ fun RoutePlannerDialog(
                 if (state.canDrawOfflineStraightLine && canBuild) {
                     OutlinedButton(
                         onClick = {
-                            keyboardController?.hide()
-                            focusManager.clearFocus()
+                            dismissDialogKeyboard()
                             onBuildOfflineStraightLineRoute()
                         },
                         border = BorderStroke(1.5.dp, Color(0xFFEC4899)),
@@ -921,8 +942,7 @@ fun RoutePlannerDialog(
 
                 Button(
                     onClick = {
-                        keyboardController?.hide()
-                        focusManager.clearFocus()
+                        dismissDialogKeyboard()
                         onBuildRoute()
                     },
                     enabled = canBuild,
@@ -1017,14 +1037,16 @@ private fun StopSlotCard(
 }
 
 /**
- * Hộp thoại tải & quản lý bản đồ Offline (SUG-002 & BUG-005):
- * - Cho phép tải trước bản đồ dọc cung đường đang mở, quanh vị trí hiện tại, hoặc 5 khu vực phổ biến ở Việt Nam.
- * - Hỗ trợ tải riêng lớp hiện tại hoặc cả 2 lớp (Đường phố + Địa hình Topo), hiện dung lượng ước tính & tiến độ.
+ * Hộp thoại tải & quản lý bản đồ Offline (SUG-002, BUG-005 & BUG-025):
+ * - Hỗ trợ tự chọn BẤT KỲ vùng nào bằng cách kéo/zoom bản đồ tới vùng đó rồi bấm "Vùng đang xem trên màn hình".
+ * - Cho chọn mức chi tiết (Z11–15 / Z11–16 chạy xe / Z11–17 siêu nét đọc rõ tên đường) kèm dung lượng MB ước tính.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OfflineMapDownloadDialog(
     activeTrack: TrailTrack?,
     myLocation: GeoPoint3D?,
+    visibleMapBounds: MapVisibleBounds?,
     hasNetworkConnection: Boolean,
     status: OfflineCacheStatus,
     onDismiss: () -> Unit,
@@ -1033,17 +1055,27 @@ fun OfflineMapDownloadDialog(
     onClearCache: () -> Unit
 ) {
     var includeBothStyles by remember { mutableStateOf(true) }
+    var selectedDetail by remember { mutableStateOf(OfflineDetailLevel.RIDING) }
     val stylesMultiplier = if (includeBothStyles) 2 else 1
 
-    val quickAreas = remember(activeTrack?.id, myLocation?.latitude, myLocation?.longitude) {
+    val quickAreas = remember(
+        activeTrack?.id,
+        myLocation?.latitude,
+        myLocation?.longitude,
+        visibleMapBounds,
+        selectedDetail
+    ) {
         buildList {
+            visibleMapBounds?.let { vis ->
+                add(OfflineTileDownloader.boundsForVisibleScreen(vis, selectedDetail))
+            }
             activeTrack?.let { track ->
-                OfflineTileDownloader.boundsForTrack(track)?.let { add(it) }
+                OfflineTileDownloader.boundsForTrack(track, selectedDetail)?.let { add(it) }
             }
             myLocation?.let { loc ->
-                add(OfflineTileDownloader.boundsAroundPoint(loc))
+                add(OfflineTileDownloader.boundsAroundPoint(loc, detailLevel = selectedDetail))
             }
-            addAll(OfflineTileDownloader.presetRegionsVn)
+            addAll(OfflineTileDownloader.presetRegionsVn.map { it.copy(maxZoom = selectedDetail.maxZoom) })
         }
     }
 
@@ -1122,7 +1154,7 @@ fun OfflineMapDownloadDialog(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Mức zoom 11–15, xem mượt cả 2 lớp khi mất sóng",
+                            text = "Mức chi tiết Z11–${selectedDetail.maxZoom}, xem mượt cả 2 lớp khi mất sóng",
                             color = Color(0xFF94A3B8),
                             fontSize = 10.sp
                         )
@@ -1132,6 +1164,38 @@ fun OfflineMapDownloadDialog(
                         enabled = !status.isDownloading,
                         onCheckedChange = { includeBothStyles = it }
                     )
+                }
+
+                // Chọn mức độ chi tiết Zoom (BUG-025) để đọc rõ tên đường khi zoom gần lúc offline
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Độ nét bản đồ tải về (kéo map tới bất kỳ vùng nào để tải tự do):",
+                        color = Color(0xFFCBD5E1),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OfflineDetailLevel.entries.forEach { level ->
+                            val isSelected = selectedDetail == level
+                            Button(
+                                onClick = { selectedDetail = level },
+                                enabled = !status.isDownloading,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isSelected) Color(0xFF0284C7) else Color(0xFF334155)
+                                )
+                            ) {
+                                Text(
+                                    text = level.titleVn,
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (status.isDownloading) {

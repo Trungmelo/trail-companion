@@ -1,5 +1,7 @@
 package com.trailcompanion.vn.map.osmdroid
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
@@ -8,6 +10,7 @@ import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Point
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
@@ -16,6 +19,7 @@ import android.view.animation.DecelerateInterpolator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -30,6 +34,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.trailcompanion.vn.BuildConfig
 import com.trailcompanion.vn.core.model.GeoPoint3D
+import com.trailcompanion.vn.core.model.MapVisibleBounds
 import com.trailcompanion.vn.core.model.ObstacleAlert
 import com.trailcompanion.vn.core.model.ObstacleType
 import com.trailcompanion.vn.core.model.ObstacleVisibilityMode
@@ -38,6 +43,9 @@ import com.trailcompanion.vn.map.contract.OsmTileStyle
 import com.trailcompanion.vn.map.contract.RideMapRenderState
 import org.osmdroid.config.Configuration
 import org.osmdroid.events.MapEventsReceiver
+import org.osmdroid.events.MapListener
+import org.osmdroid.events.ScrollEvent
+import org.osmdroid.events.ZoomEvent
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.BoundingBox
@@ -67,6 +75,7 @@ fun OsmDroidRideMapView(
     state: RideMapRenderState,
     onMapDraggedByUser: () -> Unit,
     onMapSingleTap: (GeoPoint3D) -> Unit = {},
+    onVisibleBoundsChanged: (MapVisibleBounds) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -75,6 +84,7 @@ fun OsmDroidRideMapView(
     val currentIsPickingMapPoint by rememberUpdatedState(state.isPickingMapPoint)
     val currentOnMapDraggedByUser by rememberUpdatedState(onMapDraggedByUser)
     val currentOnMapSingleTap by rememberUpdatedState(onMapSingleTap)
+    val currentOnVisibleBoundsChanged by rememberUpdatedState(onVisibleBoundsChanged)
 
     val openTopoSource: OnlineTileSourceBase = remember {
         OfflineTileDownloader.createOpenTopoTileSource()
@@ -86,6 +96,7 @@ fun OsmDroidRideMapView(
     }
 
     var lastFittedTrackId by remember { mutableStateOf<String?>(null) }
+    var lastHandledFitRouteToken by remember { mutableIntStateOf(0) }
     var lastHandledTripStartToken by remember { mutableIntStateOf(0) }
     var lastHandledRecenterToken by remember { mutableIntStateOf(0) }
     var lastHandledZoomInToken by remember { mutableIntStateOf(0) }
@@ -94,8 +105,10 @@ fun OsmDroidRideMapView(
     var lastAnimatedLocation by remember { mutableStateOf<GeoPoint3D?>(null) }
     var lastTargetOrientation by remember { mutableFloatStateOf(0f) }
     var lastCameraHeading by remember { mutableFloatStateOf(0f) }
-    var lastTripActive by remember { mutableStateOf(false) }
+    var isAnimatingToNorth by remember { mutableStateOf(false) }
     var orientationAnimator by remember { mutableStateOf<ValueAnimator?>(null) }
+    // Theo dõi mức zoom thực tế qua MapListener để mật độ nhãn cảnh báo luôn nhất quán khi zoom bằng tay (BUG-010)
+    var observedZoomBucket by remember { mutableDoubleStateOf(14.0) }
 
     val mapEventsOverlay = remember {
         MapEventsOverlay(object : MapEventsReceiver {
@@ -125,6 +138,22 @@ fun OsmDroidRideMapView(
             controller.setZoom(14.0)
             // Mặc định mở ở trung tâm Việt Nam / Đà Lạt khi chưa có GPS
             controller.setCenter(GeoPoint(11.9100, 108.4400))
+
+            addMapListener(object : MapListener {
+                override fun onScroll(event: ScrollEvent?): Boolean {
+                    emitVisibleBounds(this@apply) { currentOnVisibleBoundsChanged(it) }
+                    return false
+                }
+
+                override fun onZoom(event: ZoomEvent?): Boolean {
+                    val bucket = (zoomLevelDouble * 4.0).roundToInt() / 4.0
+                    if (abs(bucket - observedZoomBucket) >= 0.24) {
+                        observedZoomBucket = bucket
+                    }
+                    emitVisibleBounds(this@apply) { currentOnVisibleBoundsChanged(it) }
+                    return false
+                }
+            })
         }
     }
 
@@ -363,7 +392,9 @@ fun OsmDroidRideMapView(
                 } else {
                     "track:${track.id}"
                 }
-                if (lastFittedTrackId != fitKey) {
+                val explicitFitRequested = state.fitRouteRequestToken != lastHandledFitRouteToken
+                if (lastFittedTrackId != fitKey || explicitFitRequested) {
+                    lastHandledFitRouteToken = state.fitRouteRequestToken
                     val fitPoints = if (state.showAllMapRoutesOverview && dynMap != null && dynMap.routes.size > 1) {
                         dynMap.routes.flatMap { it.points }
                     } else {
@@ -376,31 +407,10 @@ fun OsmDroidRideMapView(
                 }
             }
 
-            // 3. Vẽ đồng đội trước cảnh báo nguy hiểm & gọn gàng hơn để tránh che nhãn cảnh báo (BUG-010)
-            state.groupMembers.forEach { member ->
-                val ageSec = max(0L, (System.currentTimeMillis() - member.lastUpdatedMs) / 1000L)
-                val staleSuffix = if (ageSec > 90) " (mất tín hiệu ${ageSec / 60}p)" else ""
-                val badgeColor = when {
-                    member.isSosActive -> Color.rgb(220, 38, 38)
-                    ageSec > 90 -> Color.rgb(100, 116, 139)
-                    else -> Color.rgb(22, 163, 74)
-                }
-                val labelText = if (member.isSosActive) {
-                    "🆘 ${member.displayName.take(10)}"
-                } else {
-                    "🏍 ${member.displayName.take(10)}"
-                }
-                val marker = Marker(view).apply {
-                    position = GeoPoint(member.point.latitude, member.point.longitude)
-                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                    icon = createBadgePinDrawable(view.context, labelText, badgeColor)
-                    title = "${member.displayName}$staleSuffix"
-                    snippet = "Tốc độ: ${member.speedKmh.roundToInt()} km/h • Pin: ${member.batteryPercent}% • Cao độ: ${member.point.altitudeMeters.roundToInt()}m"
-                }
-                view.overlays.add(marker)
-            }
+            // Đọc observedZoomBucket để Compose tự động cập nhật mật độ nhãn cảnh báo mỗi lần zoom tay/nút (BUG-010)
+            val effectiveZoomForLabels = max(view.zoomLevelDouble, observedZoomBucket.coerceAtMost(view.maxZoomLevel))
 
-            // 4. Vẽ các điểm đã chụp ảnh trên đường kèm tóm tắt vật thể AI
+            // 3. Vẽ các điểm đã chụp ảnh trên đường kèm tóm tắt vật thể AI
             state.photoRecords.forEach { photo ->
                 val marker = Marker(view).apply {
                     position = GeoPoint(photo.point.latitude, photo.point.longitude)
@@ -416,11 +426,14 @@ fun OsmDroidRideMapView(
                 view.overlays.add(marker)
             }
 
-            // 5. Vẽ các điểm chướng ngại vật (BUG-010: chống chồng đè theo mức zoom, dùng ghim tròn gọn khi zoom xa)
+            // 4. Vẽ các điểm chướng ngại vật (BUG-010: lọc theo đúng khoảng cách pixel thực trên màn hình -> 0% chồng đè!)
             val referenceLoc = state.myLocation ?: state.activeTrack?.points?.firstOrNull()
-            val currentZoom = view.zoomLevelDouble
-            val declutteredObstacles = declutterObstaclesForZoom(state.obstacles, currentZoom)
-            val useCompactPins = currentZoom < 15.2
+            val showFullHazardLabels = effectiveZoomForLabels >= 16.5
+            val declutteredObstacles = declutterObstaclesByScreenSpace(
+                mapView = view,
+                obstacles = state.obstacles,
+                showFullLabels = showFullHazardLabels
+            )
             declutteredObstacles.forEach { obs ->
                 val distMeters = referenceLoc?.let { GeoMath.distanceMeters(it, obs.point) }
                 val bgColor = when (obs.type) {
@@ -428,7 +441,7 @@ fun OsmDroidRideMapView(
                     ObstacleType.LANDSLIDE_ROCK, ObstacleType.STEEP_SLOPE -> Color.rgb(234, 88, 12)
                     else -> Color.rgb(217, 119, 6)
                 }
-                val markerIcon = if (useCompactPins && obs.type != ObstacleType.SOS_ACCIDENT) {
+                val markerIcon = if (!showFullHazardLabels && obs.type != ObstacleType.SOS_ACCIDENT) {
                     createCompactWarningPinDrawable(view.context, bgColor)
                 } else {
                     val badgeLabel = if (
@@ -452,6 +465,30 @@ fun OsmDroidRideMapView(
                     title = obs.title
                     val distancePrefix = distMeters?.let { "Cách bạn ${GeoMath.formatDistance(it)} • " }.orEmpty()
                     snippet = "$distancePrefix${obs.description}\n(${obs.reportedBy} • Cao độ ${obs.point.altitudeMeters.roundToInt()}m)"
+                }
+                view.overlays.add(marker)
+            }
+
+            // 5. Vẽ đồng đội SAU cảnh báo để tên đồng đội KHÔNG BAO GIỜ bị icon cảnh báo che mất (BUG-010)
+            state.groupMembers.forEach { member ->
+                val ageSec = max(0L, (System.currentTimeMillis() - member.lastUpdatedMs) / 1000L)
+                val staleSuffix = if (ageSec > 90) " (mất tín hiệu ${ageSec / 60}p)" else ""
+                val badgeColor = when {
+                    member.isSosActive -> Color.rgb(220, 38, 38)
+                    ageSec > 90 -> Color.rgb(100, 116, 139)
+                    else -> Color.rgb(22, 163, 74)
+                }
+                val labelText = if (member.isSosActive) {
+                    "🆘 ${member.displayName.take(10)}"
+                } else {
+                    "🏍 ${member.displayName.take(10)}"
+                }
+                val marker = Marker(view).apply {
+                    position = GeoPoint(member.point.latitude, member.point.longitude)
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                    icon = createBadgePinDrawable(view.context, labelText, badgeColor)
+                    title = "${member.displayName}$staleSuffix"
+                    snippet = "Tốc độ: ${member.speedKmh.roundToInt()} km/h • Pin: ${member.batteryPercent}% • Cao độ: ${member.point.altitudeMeters.roundToInt()}m"
                 }
                 view.overlays.add(marker)
             }
@@ -502,20 +539,22 @@ fun OsmDroidRideMapView(
                 view.overlays.add(marker)
             }
 
-            // 6. Vẽ vị trí hiện tại & điều khiển góc xoay Heading-Up kiểu Google Maps Trip
-            val navAnchorLocation = state.myLocation ?: if (state.isTripNavigationActive) {
+            // 6. Vẽ vị trí hiện tại & điều khiển góc xoay Heading-Up (BUG-002 & BUG-023)
+            val headingRotationModeOn = state.isHeadingLockEnabled || state.isTripNavigationActive
+            val isHeadingUpFollowing = headingRotationModeOn && state.followMyLocation
+            val navAnchorLocation = state.myLocation ?: if (headingRotationModeOn) {
                 state.activeTrack?.points?.firstOrNull()
             } else {
                 null
             }
 
-            // 6a. Xoay bản đồ theo hướng đi tới khi bật Trip Navigation (hoặc trả về Bắc 0° khi kết thúc)
+            // 6a. Xoay bản đồ theo hướng đi tới khi bật Khóa hướng / Trip;
+            // BUG-023: Luôn đảm bảo trả bản đồ thẳng về hướng Bắc (0°) khi tắt Khóa hướng / kết thúc Trip!
             val tripStartRequested = state.tripStartRequestToken != lastHandledTripStartToken
             val recenterRequested = state.recenterRequestToken != lastHandledRecenterToken
 
-            if (state.isTripNavigationActive && state.followMyLocation) {
-                // Trong osmdroid, mapOrientation quay canvas theo chiều kim đồng hồ ->
-                // muốn hướng headingDegrees nằm ở đỉnh 12 giờ màn hình thì đặt orientation = -headingDegrees.
+            if (isHeadingUpFollowing) {
+                isAnimatingToNorth = false
                 val targetOrientation = GeoMath.normalizeDegrees(-state.headingDegrees)
                 val deltaFromCurrent = abs(GeoMath.shortestAngleDeltaDegrees(view.mapOrientation, targetOrientation))
                 val deltaFromLastTarget = abs(GeoMath.shortestAngleDeltaDegrees(lastTargetOrientation, targetOrientation))
@@ -524,16 +563,26 @@ fun OsmDroidRideMapView(
                     orientationAnimator?.cancel()
                     orientationAnimator = animateMapOrientationSmoothly(view, targetOrientation)
                 }
-            } else if (!state.isTripNavigationActive && (lastTripActive || abs(GeoMath.shortestAngleDeltaDegrees(view.mapOrientation, 0f)) >= 0.5f)) {
-                lastTargetOrientation = 0f
-                orientationAnimator?.cancel()
-                orientationAnimator = animateMapOrientationSmoothly(view, 0f)
+            } else if (!headingRotationModeOn) {
+                val distFromNorth = abs(GeoMath.shortestAngleDeltaDegrees(view.mapOrientation, 0f))
+                if (distFromNorth >= 0.5f && !isAnimatingToNorth) {
+                    isAnimatingToNorth = true
+                    lastTargetOrientation = 0f
+                    orientationAnimator?.cancel()
+                    orientationAnimator = animateMapOrientationSmoothly(view, 0f) {
+                        isAnimatingToNorth = false
+                    }
+                } else if (distFromNorth < 0.5f) {
+                    isAnimatingToNorth = false
+                    if (view.mapOrientation != 0f) {
+                        view.setMapOrientation(0f, true)
+                    }
+                }
             }
-            lastTripActive = state.isTripNavigationActive
 
             navAnchorLocation?.let { loc ->
                 val myGeo = GeoPoint(loc.latitude, loc.longitude)
-                val markerIcon = if (state.isTripNavigationActive) {
+                val markerIcon = if (headingRotationModeOn) {
                     // Khi khóa bám hướng, bản đồ đã xoay theo hướng đi nên mũi tên chỉ thẳng lên 12 giờ (0°).
                     // Khi người dùng kéo tay xem chỗ khác, mũi tên tự xoay đúng hướng thực tế trên bản đồ.
                     val screenArrowAngle = if (state.followMyLocation) {
@@ -550,8 +599,8 @@ fun OsmDroidRideMapView(
                     position = myGeo
                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                     icon = markerIcon
-                    title = if (state.isTripNavigationActive) {
-                        "Đang dẫn đường • Hướng ${state.headingDegrees.roundToInt()}° (${loc.altitudeMeters.roundToInt()}m)"
+                    title = if (headingRotationModeOn) {
+                        "Hướng ${state.headingDegrees.roundToInt()}° (${loc.altitudeMeters.roundToInt()}m)"
                     } else {
                         "Vị trí của bạn (${loc.altitudeMeters.roundToInt()}m)"
                     }
@@ -559,19 +608,16 @@ fun OsmDroidRideMapView(
                 view.overlays.add(meMarker)
 
                 val locationMoved = loc != lastAnimatedLocation
-                val headingChangedDuringTrip = state.isTripNavigationActive && state.followMyLocation &&
+                val headingChangedDuringTrip = isHeadingUpFollowing &&
                     abs(GeoMath.shortestAngleDeltaDegrees(lastCameraHeading, state.headingDegrees)) >= 6f
 
-                val effectiveZoom = if (tripStartRequested && view.zoomLevelDouble < 16.5) {
-                    17.2
-                } else {
-                    view.zoomLevelDouble
-                }
+                // Khi bấm Bắt đầu Trip HOẶC bấm Về vị trí hiện tại: zoom sâu sắc nét (17.0) để nhìn rõ đường phố xung quanh
+                val desiredFocusZoom = min(view.maxZoomLevel, 17.0)
+                val shouldBoostZoom = (tripStartRequested || recenterRequested) && view.zoomLevelDouble < 16.5
+                val effectiveZoom = if (shouldBoostZoom) desiredFocusZoom else view.zoomLevelDouble
+
                 if (tripStartRequested) {
                     lastHandledTripStartToken = state.tripStartRequestToken
-                    if (view.zoomLevelDouble < 16.5) {
-                        view.controller.setZoom(effectiveZoom)
-                    }
                 }
 
                 if (tripStartRequested || recenterRequested || (state.followMyLocation && (locationMoved || headingChangedDuringTrip))) {
@@ -590,7 +636,11 @@ fun OsmDroidRideMapView(
                     } else {
                         myGeo
                     }
-                    view.controller.animateTo(cameraTargetGeo)
+                    if (shouldBoostZoom) {
+                        view.controller.animateTo(cameraTargetGeo, effectiveZoom, 380L)
+                    } else {
+                        view.controller.animateTo(cameraTargetGeo)
+                    }
                 }
             }
 
@@ -606,14 +656,12 @@ fun OsmDroidRideMapView(
                 view.controller.zoomTo(prevIntZoom, 200L)
             }
 
-            // 8. Di chuyển tới địa điểm người dùng vừa chọn khi tìm kiếm
+            // 8. Di chuyển & zoom đủ gần (17.0 sắc nét) tới địa điểm vừa tìm kiếm / vị trí hiện tại
             if (state.focusPoint != null && state.focusPointToken != lastHandledFocusToken) {
                 lastHandledFocusToken = state.focusPointToken
                 val targetGeo = GeoPoint(state.focusPoint.latitude, state.focusPoint.longitude)
-                if (view.zoomLevelDouble < 13.5) {
-                    view.controller.setZoom(14.5)
-                }
-                view.controller.animateTo(targetGeo)
+                val targetZoom = max(view.zoomLevelDouble, min(view.maxZoomLevel, 17.0))
+                view.controller.animateTo(targetGeo, targetZoom, 400L)
             }
 
             view.invalidate()
@@ -635,18 +683,39 @@ internal fun configureOsmDroidOfflineCache(context: Context) {
     osmConfig.tileFileSystemCacheTrimBytes = 200L * 1024L * 1024L
 }
 
-private fun declutterObstaclesForZoom(
-    obstacles: List<ObstacleAlert>,
-    zoomLevel: Double
-): List<ObstacleAlert> {
-    val minSeparationMeters = when {
-        zoomLevel < 12.5 -> 1_200.0
-        zoomLevel < 14.0 -> 500.0
-        zoomLevel < 15.2 -> 180.0
-        else -> 45.0
+private fun emitVisibleBounds(mapView: MapView, onBounds: (MapVisibleBounds) -> Unit) {
+    val box = mapView.boundingBox ?: return
+    if (box.latNorth > box.latSouth && box.lonEast > box.lonWest) {
+        onBounds(
+            MapVisibleBounds(
+                minLat = box.latSouth,
+                maxLat = box.latNorth,
+                minLon = box.lonWest,
+                maxLon = box.lonEast
+            )
+        )
     }
+}
+
+/**
+ * BUG-010: Lọc chồng đè nhãn cảnh báo theo đúng tọa độ pixel thực tế trên màn hình (`projection.toPixels`).
+ * - Khi hiện icon tròn gọn: tối thiểu cách nhau 30dp.
+ * - Khi hiện nhãn chữ đầy đủ: tối thiểu cách nhau 126dp ngang x 38dp dọc -> đảm bảo 0% đè nhau!
+ */
+private fun declutterObstaclesByScreenSpace(
+    mapView: MapView,
+    obstacles: List<ObstacleAlert>,
+    showFullLabels: Boolean
+): List<ObstacleAlert> {
+    if (obstacles.size <= 1) return obstacles
+    val density = mapView.context.resources.displayMetrics.density
+    val minDxPx = (if (showFullLabels) 126f else 30f) * density
+    val minDyPx = (if (showFullLabels) 38f else 30f) * density
+    val projection = mapView.projection
+    val hasValidLayout = mapView.width > 0 && mapView.height > 0
+
     val kept = mutableListOf<ObstacleAlert>()
-    // Ưu tiên giữ SOS và cảnh báo đồng đội báo trước
+    val keptPixels = mutableListOf<Point>()
     val sorted = obstacles.sortedByDescending {
         when (it.type) {
             ObstacleType.SOS_ACCIDENT -> 3
@@ -654,14 +723,28 @@ private fun declutterObstaclesForZoom(
             else -> 1
         }
     }
+
     for (obs in sorted) {
         if (obs.type == ObstacleType.SOS_ACCIDENT) {
             kept.add(obs)
+            if (hasValidLayout) {
+                keptPixels.add(projection.toPixels(GeoPoint(obs.point.latitude, obs.point.longitude), null))
+            }
             continue
         }
-        val tooClose = kept.any { GeoMath.distanceMeters(it.point, obs.point) < minSeparationMeters }
-        if (!tooClose) {
-            kept.add(obs)
+        if (hasValidLayout) {
+            val px = projection.toPixels(GeoPoint(obs.point.latitude, obs.point.longitude), null)
+            val overlaps = keptPixels.any { prev ->
+                abs(px.x - prev.x) < minDxPx && abs(px.y - prev.y) < minDyPx
+            }
+            if (!overlaps) {
+                kept.add(obs)
+                keptPixels.add(px)
+            }
+        } else {
+            val fallbackMeters = if (showFullLabels) 180.0 else 450.0
+            val tooClose = kept.any { GeoMath.distanceMeters(it.point, obs.point) < fallbackMeters }
+            if (!tooClose) kept.add(obs)
         }
     }
     return kept
@@ -864,17 +947,36 @@ private fun createNavigationArrowDrawable(context: Context, rotationDegrees: Flo
     return BitmapDrawable(context.resources, bitmap)
 }
 
-private fun animateMapOrientationSmoothly(mapView: MapView, targetOrientation: Float): ValueAnimator {
+private fun animateMapOrientationSmoothly(
+    mapView: MapView,
+    targetOrientation: Float,
+    onCompleted: () -> Unit = {}
+): ValueAnimator {
     val startOrientation = GeoMath.normalizeDegrees(mapView.mapOrientation)
     val delta = GeoMath.shortestAngleDeltaDegrees(startOrientation, targetOrientation)
+    var wasCancelled = false
     return ValueAnimator.ofFloat(0f, 1f).apply {
         duration = 280L
         interpolator = DecelerateInterpolator()
         addUpdateListener { anim ->
             val frac = anim.animatedValue as Float
             val current = GeoMath.normalizeDegrees(startOrientation + delta * frac)
-            mapView.mapOrientation = current
+            mapView.setMapOrientation(current, true)
         }
+        addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: Animator) {
+                wasCancelled = true
+            }
+
+            override fun onAnimationEnd(animation: Animator) {
+                if (!wasCancelled) {
+                    // BUG-023: Chốt chính xác góc cuối (đặc biệt là 0f hướng Bắc) & ép vẽ lại bản đồ
+                    mapView.setMapOrientation(GeoMath.normalizeDegrees(targetOrientation), true)
+                    mapView.invalidate()
+                }
+                onCompleted()
+            }
+        })
         start()
     }
 }

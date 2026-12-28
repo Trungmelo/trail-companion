@@ -165,7 +165,7 @@ object PlaceSearchAndRoutingService {
                 try {
                     val osrmUrl =
                         "https://router.project-osrm.org/route/v1/driving/$coordList?overview=full&geometries=geojson&steps=false"
-                    val osrmJson = httpGetString(osrmUrl, timeoutMs = 14_000)
+                    val osrmJson = httpGetString(osrmUrl, timeoutMs = 8_000)
                     val parsed = parseOsrmRouteGeoJson(osrmJson)
                     if (parsed.size >= 2) parsed else error("Không tìm thấy đường bộ nối các điểm đã chọn.")
                 } catch (e: IOException) {
@@ -305,11 +305,15 @@ object PlaceSearchAndRoutingService {
     }
 
     /**
-     * Lấy mẫu tối đa 90 điểm dọc tuyến để hỏi cao độ từ Open-Meteo Elevation API rồi nội suy tuyến tính.
+     * Lấy mẫu thích ứng (16–60 điểm tùy độ dài tuyến) để hỏi cao độ từ Open-Meteo nhanh hơn (giảm thời gian lập tuyến).
      */
     private fun enrichRouteWithElevations(points: List<GeoPoint3D>): List<GeoPoint3D> {
         if (points.size < 2) return points
-        val maxSamples = 90
+        val maxSamples = when {
+            points.size <= 25 -> points.size
+            points.size <= 120 -> 20
+            else -> 55
+        }
         val sampleIndices = if (points.size <= maxSamples) {
             points.indices.toList()
         } else {
@@ -326,7 +330,7 @@ object PlaceSearchAndRoutingService {
             String.format(Locale.US, "%.5f", points[it].longitude)
         }
         val url = "https://api.open-meteo.com/v1/elevation?latitude=$latParam&longitude=$lonParam"
-        val body = httpGetString(url, timeoutMs = 8_000)
+        val body = httpGetString(url, timeoutMs = 3_500)
         val elevArray = json.parseToJsonElement(body).jsonObject["elevation"]?.jsonArray
             ?: return points
         if (elevArray.size != sampleIndices.size) return points
