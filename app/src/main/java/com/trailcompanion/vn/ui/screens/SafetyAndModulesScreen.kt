@@ -59,7 +59,8 @@ fun SafetyAndModulesScreen(
     onSimulateCrashTest: () -> Unit,
     onTestLowBatteryPopup: () -> Unit,
     onTestLostSignalPopup: () -> Unit,
-    onSelectMapEngine: (MapEngineKind) -> Unit
+    onSelectMapEngine: (MapEngineKind) -> Unit,
+    onOpenVehicleTab: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val deviceProfile = remember { DeviceCapabilityChecker.inspect(context) }
@@ -324,7 +325,7 @@ fun SafetyAndModulesScreen(
             }
         }
 
-        // 4. Kết nối thiết bị OBD-II đọc thông số xe (sắp ra mắt)
+        // 4. Kết nối cảm biến xe ECU (BLE OBD - Chỉ đọc)
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -332,7 +333,7 @@ fun SafetyAndModulesScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Kết nối cảm biến xe OBD-II (Sắp ra mắt)",
+                        text = "Kết nối thông số xe ECU (BLE OBD — Chỉ đọc)",
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFFC084FC)
                     )
@@ -345,10 +346,18 @@ fun SafetyAndModulesScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Hỗ trợ kết nối đầu đọc Bluetooth ELM327 ở bản cập nhật tới để theo dõi vòng tua máy, nhiệt độ nước mát và điện áp ắc-quy ngay trên bản đồ.",
+                        text = "Đã tích hợp tab 'Xe ECU' riêng tư & Cửa sổ nổi (Floating Window) đọc RPM, nhiệt độ nước mát, điện áp ắc-quy, TPS, AFR và cảnh báo quá nhiệt.",
                         fontSize = 12.sp,
                         color = Color(0xFF94A3B8)
                     )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = onOpenVehicleTab,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
+                    ) {
+                        Text("Mở tab Thông số xe (Xe ECU)", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }

@@ -35,9 +35,13 @@ import com.trailcompanion.vn.map.contract.MapEngineKind
 import com.trailcompanion.vn.map.contract.OsmTileStyle
 import com.trailcompanion.vn.map.contract.RideMapRenderState
 import com.trailcompanion.vn.map.osmdroid.OfflineTileDownloader
+import com.trailcompanion.vn.obd.BleScannedDevice
+import com.trailcompanion.vn.obd.DnTuningBleObdModule
 import com.trailcompanion.vn.obd.ObdModuleContract
 import com.trailcompanion.vn.obd.ObdVehicleTelemetry
-import com.trailcompanion.vn.obd.PlaceholderObdModule
+import com.trailcompanion.vn.obd.VehicleFloatingWindowService
+import com.trailcompanion.vn.obd.VehicleMonitorConfig
+import com.trailcompanion.vn.obd.VehicleTelemetryHub
 import com.trailcompanion.vn.parser.GoogleDriveTrailImporter
 import com.trailcompanion.vn.parser.TrailFileParser
 import com.trailcompanion.vn.routing.OfflineRoutingUnavailableException
@@ -72,7 +76,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val locationTracker = RideLocationTracker(appContext)
     val groupSyncManager = MqttGroupSyncManager(localDb, viewModelScope)
-    val obdModule: ObdModuleContract = PlaceholderObdModule()
+    val bleObdModule: DnTuningBleObdModule = VehicleTelemetryHub.getOrCreateModule(appContext)
+    val obdModule: ObdModuleContract = bleObdModule
+    private var lastFuelGpsPoint: GeoPoint3D? = null
 
     val systemHealthMonitor = SystemHealthMonitor(
         context = appContext,
@@ -164,6 +170,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val safetyState: StateFlow<MotionSafetyState> = crashDetector.safetyState
     val healthState: StateFlow<SystemHealthState> = systemHealthMonitor.healthState
     val obdState: StateFlow<ObdVehicleTelemetry> = obdModule.telemetryState
+    val vehicleConfig: StateFlow<VehicleMonitorConfig> = bleObdModule.config
+    val scannedBleDevices: StateFlow<List<BleScannedDevice>> = bleObdModule.scannedDevices
+    val isBleScanning: StateFlow<Boolean> = bleObdModule.isScanning
+    val isFloatingWindowActive: StateFlow<Boolean> = VehicleTelemetryHub.isFloatingWindowActive
 
     val allObstacles: StateFlow<List<ObstacleAlert>> = combine(
         _activeTrack,
@@ -563,6 +573,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             locationTracker.latestReading.collect { reading ->
                 if (reading != null) {
                     crashDetector.updateCurrentSpeedKmh(reading.speedKmh)
+                    val prev = lastFuelGpsPoint
+                    val deltaMeters = if (prev != null) {
+                        GeoMath.distanceMeters(prev, reading.point)
+                    } else {
+                        0.0
+                    }
+                    lastFuelGpsPoint = reading.point
+                    // Cập nhật tốc độ & quãng đường tiêu thụ xăng cục bộ (KHÔNG gửi dữ liệu ECU lên nhóm)
+                    bleObdModule.onGpsRideUpdate(reading.speedKmh, deltaMeters)
+
                     groupSyncManager.publishMyLocation(
                         point = reading.point,
                         speedKmh = reading.speedKmh,
@@ -1381,6 +1401,77 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         EmergencyCallHelper.placeEmergencyCall(appContext, phoneNumber)
+    }
+
+    fun startObdBleScan() {
+        bleObdModule.startBleScan()
+            .onSuccess { showMessage("Đang dò cục OBD Bluetooth BLE (10 giây)...") }
+            .onFailure { err -> showMessage(err.localizedMessage ?: "Không thể quét Bluetooth BLE") }
+    }
+
+    fun connectObdDevice(device: BleScannedDevice) {
+        bleObdModule.connectToMac(device.macAddress, device.name)
+            .onSuccess { showMessage("Đang kết nối tới ${device.name}...") }
+            .onFailure { err -> showMessage(err.localizedMessage ?: "Kết nối BLE thất bại") }
+    }
+
+    fun reconnectLastObdDevice() {
+        val mac = obdState.value.adapterMac
+        if (mac.isNullOrBlank()) {
+            startObdBleScan()
+            return
+        }
+        bleObdModule.connectToMac(mac, obdState.value.adapterName)
+            .onSuccess { showMessage("Đang kết nối lại ${obdState.value.adapterName}...") }
+            .onFailure { err -> showMessage(err.localizedMessage ?: "Không thể kết nối lại") }
+    }
+
+    fun disconnectObd() {
+        bleObdModule.disconnect()
+        showMessage("Đã ngắt kết nối OBD xe")
+    }
+
+    fun toggleObdDemoMode(enable: Boolean) {
+        if (enable) {
+            bleObdModule.startDemoSimulation()
+            showMessage("Đã bật chế độ mô phỏng thông số ECU xe")
+        } else {
+            bleObdModule.stopDemoSimulation()
+            showMessage("Đã tắt chế độ mô phỏng ECU")
+        }
+    }
+
+    fun resetFuelTankFull() {
+        bleObdModule.resetFuelTankFull()
+        showMessage("Đã đặt lại bình xăng 100% (Trip 0.0 km)")
+    }
+
+    fun calibrateFuelRefuel(actualLitersPumped: Float) {
+        val resultMsg = bleObdModule.refuelFullAndCalibrate(actualLitersPumped)
+        showMessage(resultMsg)
+    }
+
+    fun resetVehiclePeaks() {
+        bleObdModule.resetSessionPeaks()
+        showMessage("Đã xóa các mức đỉnh RPM / Nhiệt độ / Điện áp")
+    }
+
+    fun updateVehicleConfig(transform: (VehicleMonitorConfig) -> VehicleMonitorConfig) {
+        bleObdModule.updateConfig(transform)
+    }
+
+    fun setFloatingWindowEnabled(enable: Boolean) {
+        if (enable) {
+            val started = VehicleFloatingWindowService.start(appContext)
+            if (started) {
+                showMessage("Đã bật Cửa sổ nổi Thông số xe (kéo thả tự do trên màn hình)")
+            } else {
+                showMessage("Cần cấp quyền 'Hiển thị trên ứng dụng khác' để mở Cửa sổ nổi")
+            }
+        } else {
+            VehicleFloatingWindowService.stop(appContext)
+            showMessage("Đã tắt Cửa sổ nổi Thông số xe")
+        }
     }
 
     fun clearBanner() {

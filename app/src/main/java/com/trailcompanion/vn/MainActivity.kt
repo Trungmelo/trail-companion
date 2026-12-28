@@ -3,8 +3,10 @@ package com.trailcompanion.vn
 import android.Manifest
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -20,6 +22,7 @@ import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -30,27 +33,34 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.trailcompanion.vn.map.contract.MapEngineKind
+import com.trailcompanion.vn.obd.VehicleFloatingWindowService
 import com.trailcompanion.vn.ui.MainViewModel
 import com.trailcompanion.vn.ui.components.GiantSafetyAndSystemPopups
 import com.trailcompanion.vn.ui.screens.CameraGalleryScreen
 import com.trailcompanion.vn.ui.screens.GroupRoomScreen
 import com.trailcompanion.vn.ui.screens.MapRideScreen
 import com.trailcompanion.vn.ui.screens.SafetyAndModulesScreen
+import com.trailcompanion.vn.ui.screens.VehicleTelemetryScreen
 import com.trailcompanion.vn.ui.theme.TrailCompanionTheme
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private val requestedTabFromIntent = mutableIntStateOf(-1)
+    private val hasOverlayPermissionState = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        hasOverlayPermissionState.value = VehicleFloatingWindowService.canDrawOverlays(this)
         handleIncomingIntent(intent)
 
         setContent {
@@ -61,6 +71,10 @@ class MainActivity : ComponentActivity() {
                 val safetyState by viewModel.safetyState.collectAsStateWithLifecycle()
                 val healthState by viewModel.healthState.collectAsStateWithLifecycle()
                 val obdState by viewModel.obdState.collectAsStateWithLifecycle()
+                val vehicleConfig by viewModel.vehicleConfig.collectAsStateWithLifecycle()
+                val scannedBleDevices by viewModel.scannedBleDevices.collectAsStateWithLifecycle()
+                val isBleScanning by viewModel.isBleScanning.collectAsStateWithLifecycle()
+                val isFloatingWindowActive by viewModel.isFloatingWindowActive.collectAsStateWithLifecycle()
                 val photoRecords by viewModel.photoRecords.collectAsStateWithLifecycle()
                 val savedBuddies by viewModel.savedBuddies.collectAsStateWithLifecycle()
                 val isCapturingPhoto by viewModel.isCapturingPhoto.collectAsStateWithLifecycle()
@@ -78,6 +92,15 @@ class MainActivity : ComponentActivity() {
 
                 var selectedTab by remember { mutableIntStateOf(0) }
                 val snackbarHostState = remember { SnackbarHostState() }
+                val pendingIntentTab by requestedTabFromIntent
+                val hasOverlayPermission by hasOverlayPermissionState
+
+                LaunchedEffect(pendingIntentTab) {
+                    if (pendingIntentTab in 0..4) {
+                        selectedTab = pendingIntentTab
+                        requestedTabFromIntent.intValue = -1
+                    }
+                }
 
                 // BUG-008: Bấm nút Back ở các tab khác sẽ quay về tab Bản đồ thay vì thoát app
                 BackHandler(enabled = selectedTab != 0) {
@@ -142,6 +165,24 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Xin quyền Bluetooth BLE khi người dùng bấm dò cục OBD
+                val blePermissionsLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestMultiplePermissions()
+                ) {
+                    viewModel.startObdBleScan()
+                }
+
+                // Xin quyền vẽ Cửa sổ nổi đè lên ứng dụng khác (SYSTEM_ALERT_WINDOW)
+                val overlayPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartActivityForResult()
+                ) {
+                    val granted = VehicleFloatingWindowService.canDrawOverlays(this@MainActivity)
+                    hasOverlayPermissionState.value = granted
+                    if (granted) {
+                        viewModel.setFloatingWindowEnabled(true)
+                    }
+                }
+
                 Scaffold(
                     bottomBar = {
                         NavigationBar {
@@ -149,25 +190,31 @@ class MainActivity : ComponentActivity() {
                                 selected = selectedTab == 0,
                                 onClick = { selectedTab = 0 },
                                 icon = { Icon(Icons.Default.Map, contentDescription = null) },
-                                label = { Text("Bản đồ") }
+                                label = { Text("Bản đồ", fontSize = 11.sp, maxLines = 1) }
                             )
                             NavigationBarItem(
-                                selected = selectedTab == 1,
-                                onClick = { selectedTab = 1 },
-                                icon = { Icon(Icons.Default.Groups, contentDescription = null) },
-                                label = { Text("Phòng nhóm") }
+                                selected = selectedTab == TAB_VEHICLE_ECU,
+                                onClick = { selectedTab = TAB_VEHICLE_ECU },
+                                icon = { Icon(Icons.Default.Speed, contentDescription = null) },
+                                label = { Text("Xe ECU", fontSize = 11.sp, maxLines = 1) }
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 2,
                                 onClick = { selectedTab = 2 },
-                                icon = { Icon(Icons.Default.PhotoCamera, contentDescription = null) },
-                                label = { Text("Chụp AI") }
+                                icon = { Icon(Icons.Default.Groups, contentDescription = null) },
+                                label = { Text("Nhóm", fontSize = 11.sp, maxLines = 1) }
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 3,
                                 onClick = { selectedTab = 3 },
+                                icon = { Icon(Icons.Default.PhotoCamera, contentDescription = null) },
+                                label = { Text("Chụp AI", fontSize = 11.sp, maxLines = 1) }
+                            )
+                            NavigationBarItem(
+                                selected = selectedTab == 4,
+                                onClick = { selectedTab = 4 },
                                 icon = { Icon(Icons.Default.Security, contentDescription = null) },
-                                label = { Text("An toàn") }
+                                label = { Text("An toàn", fontSize = 11.sp, maxLines = 1) }
                             )
                         }
                     }
@@ -309,7 +356,46 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
 
-                            1 -> GroupRoomScreen(
+                            TAB_VEHICLE_ECU -> VehicleTelemetryScreen(
+                                telemetry = obdState,
+                                config = vehicleConfig,
+                                scannedDevices = scannedBleDevices,
+                                isScanning = isBleScanning,
+                                isFloatingWindowActive = isFloatingWindowActive,
+                                hasOverlayPermission = hasOverlayPermission,
+                                onToggleFloatingWindow = { enable ->
+                                    if (enable && !VehicleFloatingWindowService.canDrawOverlays(this@MainActivity)) {
+                                        val settingsIntent = Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            Uri.parse("package:$packageName")
+                                        )
+                                        overlayPermissionLauncher.launch(settingsIntent)
+                                    } else {
+                                        viewModel.setFloatingWindowEnabled(enable)
+                                    }
+                                },
+                                onStartBleScan = {
+                                    val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                        arrayOf(
+                                            Manifest.permission.BLUETOOTH_SCAN,
+                                            Manifest.permission.BLUETOOTH_CONNECT
+                                        )
+                                    } else {
+                                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                                    }
+                                    blePermissionsLauncher.launch(perms)
+                                },
+                                onConnectDevice = { dev -> viewModel.connectObdDevice(dev) },
+                                onReconnectLastDevice = { viewModel.reconnectLastObdDevice() },
+                                onDisconnectObd = { viewModel.disconnectObd() },
+                                onToggleDemoMode = { enable -> viewModel.toggleObdDemoMode(enable) },
+                                onResetFuelTankFull = { viewModel.resetFuelTankFull() },
+                                onCalibrateFuelRefuel = { liters -> viewModel.calibrateFuelRefuel(liters) },
+                                onResetPeaks = { viewModel.resetVehiclePeaks() },
+                                onUpdateConfig = { transform -> viewModel.updateVehicleConfig(transform) }
+                            )
+
+                            2 -> GroupRoomScreen(
                                 roomState = roomState,
                                 myLocation = mapState.myLocation,
                                 savedBuddies = savedBuddies,
@@ -329,7 +415,7 @@ class MainActivity : ComponentActivity() {
                                 onDeleteBuddy = { id -> viewModel.removeSavedBuddy(id) }
                             )
 
-                            2 -> CameraGalleryScreen(
+                            3 -> CameraGalleryScreen(
                                 currentLocation = mapState.myLocation ?: rideProgress.currentLocation,
                                 photoRecords = photoRecords,
                                 isCapturing = isCapturingPhoto,
@@ -338,7 +424,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
 
-                            3 -> SafetyAndModulesScreen(
+                            4 -> SafetyAndModulesScreen(
                                 safetyState = safetyState,
                                 obdState = obdState,
                                 currentEngineKind = mapState.engineKind,
@@ -366,6 +452,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onSelectMapEngine = { kind ->
                                     viewModel.setMapEngineKind(kind)
+                                },
+                                onOpenVehicleTab = {
+                                    selectedTab = TAB_VEHICLE_ECU
                                 }
                             )
                         }
@@ -398,6 +487,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        hasOverlayPermissionState.value = VehicleFloatingWindowService.canDrawOverlays(this)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingIntent(intent)
@@ -414,6 +508,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
+        val openTab = intent?.getIntExtra(EXTRA_OPEN_TAB, -1) ?: -1
+        if (openTab in 0..4) {
+            requestedTabFromIntent.intValue = openTab
+        }
         val dataUri = intent?.data ?: return
         if (dataUri.scheme == "trailcompanion" && dataUri.host == "join") {
             val code = dataUri.getQueryParameter("room").orEmpty()
@@ -427,5 +525,10 @@ class MainActivity : ComponentActivity() {
         } else if (intent.action == Intent.ACTION_VIEW) {
             viewModel.importTrailFileFromUri(dataUri)
         }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_TAB = "extra_open_tab"
+        const val TAB_VEHICLE_ECU = 1
     }
 }
