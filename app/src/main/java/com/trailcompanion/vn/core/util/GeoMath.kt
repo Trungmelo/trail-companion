@@ -6,6 +6,7 @@ import com.trailcompanion.vn.core.model.GeoPoint3D
 import com.trailcompanion.vn.core.model.ObstacleAlert
 import com.trailcompanion.vn.core.model.ObstacleSource
 import com.trailcompanion.vn.core.model.ObstacleType
+import com.trailcompanion.vn.core.model.ObstacleVisibilityMode
 import com.trailcompanion.vn.core.model.RideProgressStats
 import com.trailcompanion.vn.core.model.TrailTrack
 import com.trailcompanion.vn.core.model.TrailWaypoint
@@ -119,68 +120,193 @@ object GeoMath {
     }
 
     /**
-     * Tự động dự đoán các chướng ngại vật có thể có trên đường từ hình học lộ trình
-     * (khúc cua tay áo, dốc đứng > 10%) và từ các Waypoint cảnh báo trong file GPX/KML/KMZ.
+     * Phân màu cao độ cho tuyến gồm nhiều đoạn rời nhau (MultiGeometry / trkseg),
+     * đảm bảo KHÔNG nối thẳng điểm cuối đoạn trước sang điểm đầu đoạn sau.
      */
-    fun predictRouteHazards(
+    fun buildElevationColoredSegmentsForSegments(
+        segments: List<List<GeoPoint3D>>
+    ): List<ColoredTrackSegment> {
+        return segments.flatMap { seg ->
+            if (seg.size >= 2) buildElevationColoredSegments(seg) else emptyList()
+        }
+    }
+
+    /**
+     * Làm sạch 1 đoạn đường từ KMZ/KML/GPX:
+     * - Lọc bỏ các điểm trùng sát nhau (< 0.5m).
+     * - Cắt bỏ điểm "đóng vòng giả" (loop) khi điểm cuối bị nối thẳng ngược về điểm đầu bằng một đoạn nhảy bất thường.
+     * - Tối ưu nhẹ số điểm (Douglas-Peucker ~4m) nếu đoạn quá dày (> 1.200 điểm) để mượt trên máy Android yếu.
+     */
+    fun sanitizeAndOptimizeSegment(rawPoints: List<GeoPoint3D>): List<GeoPoint3D> {
+        if (rawPoints.size < 2) return rawPoints
+
+        val deduped = ArrayList<GeoPoint3D>(rawPoints.size)
+        deduped.add(rawPoints.first())
+        for (i in 1 until rawPoints.size) {
+            val pt = rawPoints[i]
+            if (distanceMeters(deduped.last(), pt) >= 0.5) {
+                deduped.add(pt)
+            }
+        }
+        if (deduped.size < 2) return deduped
+
+        // Phát hiện điểm đóng vòng giả (cuối đoạn nhảy thẳng về đúng điểm đầu)
+        val withoutFakeLoop = if (deduped.size >= 4) {
+            val firstToLast = distanceMeters(deduped.first(), deduped.last())
+            val lastStep = distanceMeters(deduped[deduped.lastIndex - 1], deduped.last())
+            var sumPrevSteps = 0.0
+            for (i in 1 until deduped.lastIndex) {
+                sumPrevSteps += distanceMeters(deduped[i - 1], deduped[i])
+            }
+            val avgPrevStep = sumPrevSteps / max(1, deduped.lastIndex - 1)
+            if (firstToLast <= 25.0 && lastStep > max(120.0, avgPrevStep * 3.5)) {
+                deduped.dropLast(1)
+            } else {
+                deduped
+            }
+        } else {
+            deduped
+        }
+
+        return if (withoutFakeLoop.size > 1_200) {
+            simplifyDouglasPeucker(withoutFakeLoop, toleranceMeters = 4.0)
+        } else {
+            withoutFakeLoop
+        }
+    }
+
+    private fun simplifyDouglasPeucker(
         points: List<GeoPoint3D>,
+        toleranceMeters: Double
+    ): List<GeoPoint3D> {
+        if (points.size <= 2) return points
+        val keep = BooleanArray(points.size)
+        keep[0] = true
+        keep[points.lastIndex] = true
+
+        val stack = ArrayDeque<Pair<Int, Int>>()
+        stack.addLast(0 to points.lastIndex)
+
+        while (stack.isNotEmpty()) {
+            val (startIdx, endIdx) = stack.removeLast()
+            var maxDist = 0.0
+            var splitIdx = -1
+            val a = points[startIdx]
+            val b = points[endIdx]
+            for (i in (startIdx + 1) until endIdx) {
+                val d = perpendicularDistanceMeters(points[i], a, b)
+                if (d > maxDist) {
+                    maxDist = d
+                    splitIdx = i
+                }
+            }
+            if (maxDist > toleranceMeters && splitIdx != -1) {
+                keep[splitIdx] = true
+                stack.addLast(startIdx to splitIdx)
+                stack.addLast(splitIdx to endIdx)
+            }
+        }
+
+        val out = ArrayList<GeoPoint3D>()
+        for (i in points.indices) {
+            if (keep[i]) out.add(points[i])
+        }
+        return out
+    }
+
+    private fun perpendicularDistanceMeters(
+        p: GeoPoint3D,
+        a: GeoPoint3D,
+        b: GeoPoint3D
+    ): Double {
+        val cosLat = cos(Math.toRadians((a.latitude + b.latitude) / 2.0))
+        val metersPerDegLat = 111_320.0
+        val metersPerDegLon = 111_320.0 * cosLat
+        val ax = a.longitude * metersPerDegLon
+        val ay = a.latitude * metersPerDegLat
+        val bx = b.longitude * metersPerDegLon
+        val by = b.latitude * metersPerDegLat
+        val px = p.longitude * metersPerDegLon
+        val py = p.latitude * metersPerDegLat
+
+        val dx = bx - ax
+        val dy = by - ay
+        val lenSq = dx * dx + dy * dy
+        if (lenSq < 1e-6) {
+            return sqrt((px - ax) * (px - ax) + (py - ay) * (py - ay))
+        }
+        val t = (((px - ax) * dx + (py - ay) * dy) / lenSq).coerceIn(0.0, 1.0)
+        val projX = ax + t * dx
+        val projY = ay + t * dy
+        return sqrt((px - projX) * (px - projX) + (py - projY) * (py - projY))
+    }
+
+    /**
+     * Tự động dự đoán chướng ngại vật trên tuyến gồm nhiều đoạn rời nhau (không tính góc cua/dốc giả giữa 2 đoạn).
+     */
+    fun predictRouteHazardsForSegments(
+        segments: List<List<GeoPoint3D>>,
         waypoints: List<TrailWaypoint>
     ): List<ObstacleAlert> {
         val hazards = mutableListOf<ObstacleAlert>()
         var cumulativeDist = 0.0
-        var lastSharpTurnDist = -500.0
-        var lastSteepSlopeDist = -800.0
 
-        for (i in 1 until points.size) {
-            val prev = points[i - 1]
-            val curr = points[i]
-            val segDist = distanceMeters(prev, curr)
-            cumulativeDist += segDist
+        segments.forEach { points ->
+            if (points.size < 2) return@forEach
+            var lastSharpTurnDist = cumulativeDist - 500.0
+            var lastSteepSlopeDist = cumulativeDist - 800.0
 
-            // 1. Phát hiện đèo dốc cao hoặc đổ đèo nguy hiểm (> 10%)
-            if (segDist >= 15.0) {
-                val gradePct = ((curr.altitudeMeters - prev.altitudeMeters) / segDist) * 100.0
-                if (kotlin.math.abs(gradePct) >= 10.5 && (cumulativeDist - lastSteepSlopeDist) >= 500.0) {
-                    val isUphill = gradePct > 0
-                    val gradeRounded = (kotlin.math.abs(gradePct) * 10).roundToInt() / 10.0
-                    hazards.add(
-                        ObstacleAlert(
-                            id = "auto-slope-${UUID.randomUUID()}",
-                            type = ObstacleType.STEEP_SLOPE,
-                            title = if (isUphill) "Đoạn leo dốc cao ($gradeRounded%)" else "Đoạn đổ đèo dốc ($gradeRounded%)",
-                            description = if (isUphill) {
-                                "Cao độ ${curr.altitudeMeters.roundToInt()}m — giữ đều ga, về số thấp."
-                            } else {
-                                "Cao độ ${curr.altitudeMeters.roundToInt()}m — phanh bằng động cơ, tránh rà phanh liên tục."
-                            },
-                            point = curr,
-                            reportedBy = "Phân tích địa hình",
-                            source = ObstacleSource.AUTO_PREDICTED_FROM_MAP,
-                            distanceAlongTrackMeters = cumulativeDist
+            for (i in 1 until points.size) {
+                val prev = points[i - 1]
+                val curr = points[i]
+                val segDist = distanceMeters(prev, curr)
+                cumulativeDist += segDist
+
+                // 1. Phát hiện đèo dốc cao hoặc đổ đèo nguy hiểm (> 10%)
+                if (segDist >= 15.0) {
+                    val gradePct = ((curr.altitudeMeters - prev.altitudeMeters) / segDist) * 100.0
+                    if (kotlin.math.abs(gradePct) >= 10.5 && (cumulativeDist - lastSteepSlopeDist) >= 500.0) {
+                        val isUphill = gradePct > 0
+                        val gradeRounded = (kotlin.math.abs(gradePct) * 10).roundToInt() / 10.0
+                        hazards.add(
+                            ObstacleAlert(
+                                id = "auto-slope-${UUID.randomUUID()}",
+                                type = ObstacleType.STEEP_SLOPE,
+                                title = if (isUphill) "Đoạn leo dốc cao ($gradeRounded%)" else "Đoạn đổ đèo dốc ($gradeRounded%)",
+                                description = if (isUphill) {
+                                    "Cao độ ${curr.altitudeMeters.roundToInt()}m — giữ đều ga, về số thấp."
+                                } else {
+                                    "Cao độ ${curr.altitudeMeters.roundToInt()}m — phanh bằng động cơ, tránh rà phanh liên tục."
+                                },
+                                point = curr,
+                                reportedBy = "Phân tích địa hình",
+                                source = ObstacleSource.AUTO_PREDICTED_FROM_MAP,
+                                distanceAlongTrackMeters = cumulativeDist
+                            )
                         )
-                    )
-                    lastSteepSlopeDist = cumulativeDist
+                        lastSteepSlopeDist = cumulativeDist
+                    }
                 }
-            }
 
-            // 2. Phát hiện khúc cua gắt / cua tay áo (góc ngoặt >= 85 độ)
-            if (i < points.size - 1) {
-                val next = points[i + 1]
-                val turnAngle = turnAngleDeltaDegrees(prev, curr, next)
-                if (turnAngle >= 85.0 && (cumulativeDist - lastSharpTurnDist) >= 300.0) {
-                    hazards.add(
-                        ObstacleAlert(
-                            id = "auto-turn-${UUID.randomUUID()}",
-                            type = ObstacleType.SHARP_TURN,
-                            title = "Khúc cua gắt (${turnAngle.roundToInt()}°)",
-                            description = "Giảm tốc độ, bấm còi báo hiệu và giữ đúng phần đường trước khi vào cua.",
-                            point = curr,
-                            reportedBy = "Phân tích địa hình",
-                            source = ObstacleSource.AUTO_PREDICTED_FROM_MAP,
-                            distanceAlongTrackMeters = cumulativeDist
+                // 2. Phát hiện khúc cua gắt / cua tay áo (góc ngoặt >= 85 độ)
+                if (i < points.size - 1) {
+                    val next = points[i + 1]
+                    val turnAngle = turnAngleDeltaDegrees(prev, curr, next)
+                    if (turnAngle >= 85.0 && (cumulativeDist - lastSharpTurnDist) >= 300.0) {
+                        hazards.add(
+                            ObstacleAlert(
+                                id = "auto-turn-${UUID.randomUUID()}",
+                                type = ObstacleType.SHARP_TURN,
+                                title = "Khúc cua gắt (${turnAngle.roundToInt()}°)",
+                                description = "Giảm tốc độ, bấm còi báo hiệu và giữ đúng phần đường trước khi vào cua.",
+                                point = curr,
+                                reportedBy = "Phân tích địa hình",
+                                source = ObstacleSource.AUTO_PREDICTED_FROM_MAP,
+                                distanceAlongTrackMeters = cumulativeDist
+                            )
                         )
-                    )
-                    lastSharpTurnDist = cumulativeDist
+                        lastSharpTurnDist = cumulativeDist
+                    }
                 }
             }
         }
@@ -216,6 +342,44 @@ object GeoMath {
     }
 
     /**
+     * Tự động dự đoán các chướng ngại vật có thể có trên đường từ hình học lộ trình
+     * (khúc cua tay áo, dốc đứng > 10%) và từ các Waypoint cảnh báo trong file GPX/KML/KMZ.
+     */
+    fun predictRouteHazards(
+        points: List<GeoPoint3D>,
+        waypoints: List<TrailWaypoint>
+    ): List<ObstacleAlert> = predictRouteHazardsForSegments(listOf(points), waypoints)
+
+    /**
+     * Lọc danh sách cảnh báo trên đường theo chế độ hiển thị:
+     * - [ObstacleVisibilityMode.SHOW_ALL]: giữ toàn bộ cảnh báo.
+     * - [ObstacleVisibilityMode.OFF]: ẩn cảnh báo thường, chỉ giữ tín hiệu SOS khẩn cấp.
+     * - [ObstacleVisibilityMode.DYNAMIC_NEARBY]: chỉ hiện cảnh báo khi người dùng tới gần trong [dynamicRadiusMeters]
+     *   (và luôn ưu tiên giữ tín hiệu SOS khẩn cấp).
+     */
+    fun filterObstaclesForVisibility(
+        allObstacles: List<ObstacleAlert>,
+        mode: ObstacleVisibilityMode,
+        referenceLocation: GeoPoint3D?,
+        dynamicRadiusMeters: Double
+    ): List<ObstacleAlert> {
+        return when (mode) {
+            ObstacleVisibilityMode.SHOW_ALL -> allObstacles
+            ObstacleVisibilityMode.OFF -> allObstacles.filter { it.type == ObstacleType.SOS_ACCIDENT }
+            ObstacleVisibilityMode.DYNAMIC_NEARBY -> {
+                if (referenceLocation == null) {
+                    allObstacles.filter { it.type == ObstacleType.SOS_ACCIDENT }
+                } else {
+                    allObstacles.filter { obs ->
+                        obs.type == ObstacleType.SOS_ACCIDENT ||
+                            distanceMeters(referenceLocation, obs.point) <= dynamicRadiusMeters
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Tính toán vị trí hiện tại so với cung đường: quãng đường đã đi, quãng đường còn lại,
      * thời gian dự kiến (có bù hệ số leo dốc), lệch cung đường và chướng ngại vật sắp tới gần nhất.
      */
@@ -223,11 +387,14 @@ object GeoMath {
         currentLocation: GeoPoint3D,
         speedKmh: Float,
         track: TrailTrack?,
-        allObstacles: List<ObstacleAlert>
+        allObstacles: List<ObstacleAlert>,
+        upcomingAlertRadiusMeters: Double = 2_500.0
     ): RideProgressStats {
         val upcomingPair = allObstacles
             .map { obs -> obs to distanceMeters(currentLocation, obs.point) }
-            .filter { (_, dist) -> dist <= 2_500.0 } // Cảnh báo trong bán kính 2.5 km
+            .filter { (obs, dist) ->
+                obs.type == ObstacleType.SOS_ACCIDENT || dist <= upcomingAlertRadiusMeters
+            }
             .minByOrNull { it.second }
 
         if (track == null || track.points.size < 2) {
@@ -296,6 +463,14 @@ object GeoMath {
             String.format("%.2f km", meters / 1000.0)
         } else {
             "${meters.roundToInt()} m"
+        }
+    }
+
+    fun formatShortRadius(meters: Int): String {
+        return when {
+            meters >= 1000 && meters % 1000 == 0 -> "${meters / 1000}km"
+            meters >= 1000 -> String.format("%.1fkm", meters / 1000.0)
+            else -> "${meters}m"
         }
     }
 }

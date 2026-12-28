@@ -1,6 +1,7 @@
 package com.trailcompanion.vn.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.camera.core.ImageCapture
 import androidx.lifecycle.AndroidViewModel
@@ -8,12 +9,18 @@ import androidx.lifecycle.viewModelScope
 import com.trailcompanion.vn.camera.TrailCameraManager
 import com.trailcompanion.vn.core.model.CapturedPhotoRecord
 import com.trailcompanion.vn.core.model.ContactBuddy
+import com.trailcompanion.vn.core.model.DynamicTrailMap
 import com.trailcompanion.vn.core.model.GeoPoint3D
 import com.trailcompanion.vn.core.model.MotionSafetyState
 import com.trailcompanion.vn.core.model.ObstacleAlert
 import com.trailcompanion.vn.core.model.ObstacleSource
 import com.trailcompanion.vn.core.model.ObstacleType
+import com.trailcompanion.vn.core.model.ObstacleVisibilityMode
+import com.trailcompanion.vn.core.model.PlaceSearchResult
 import com.trailcompanion.vn.core.model.RideProgressStats
+import com.trailcompanion.vn.core.model.RoutePickTarget
+import com.trailcompanion.vn.core.model.RoutePlannerState
+import com.trailcompanion.vn.core.model.RouteStop
 import com.trailcompanion.vn.core.model.SystemHealthState
 import com.trailcompanion.vn.core.model.TrailTrack
 import com.trailcompanion.vn.core.storage.LocalStoreDatabase
@@ -26,7 +33,9 @@ import com.trailcompanion.vn.map.contract.RideMapRenderState
 import com.trailcompanion.vn.obd.ObdModuleContract
 import com.trailcompanion.vn.obd.ObdVehicleTelemetry
 import com.trailcompanion.vn.obd.PlaceholderObdModule
+import com.trailcompanion.vn.parser.GoogleDriveTrailImporter
 import com.trailcompanion.vn.parser.TrailFileParser
+import com.trailcompanion.vn.routing.PlaceSearchAndRoutingService
 import com.trailcompanion.vn.safety.EmergencyCallHelper
 import com.trailcompanion.vn.safety.GyroCrashDetector
 import com.trailcompanion.vn.safety.SystemHealthMonitor
@@ -49,6 +58,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val localDb = LocalStoreDatabase(appContext)
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     val locationTracker = RideLocationTracker(appContext)
     val groupSyncManager = MqttGroupSyncManager(localDb, viewModelScope)
@@ -68,6 +78,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     )
 
+    private val _activeDynamicMap = MutableStateFlow<DynamicTrailMap?>(null)
+    private val _selectedRouteIndex = MutableStateFlow(0)
+    private val _showAllMapRoutesOverview = MutableStateFlow(false)
+
+    private val _savedDynamicMaps = MutableStateFlow<List<DynamicTrailMap>>(emptyList())
+    val savedDynamicMaps: StateFlow<List<DynamicTrailMap>> = _savedDynamicMaps.asStateFlow()
+
+    private val _isEnrichingElevation = MutableStateFlow(false)
+    val isEnrichingElevation: StateFlow<Boolean> = _isEnrichingElevation.asStateFlow()
+
+    private val _routeSelectorPromptToken = MutableStateFlow(0)
+    val routeSelectorPromptToken: StateFlow<Int> = _routeSelectorPromptToken.asStateFlow()
+
     private val _activeTrack = MutableStateFlow<TrailTrack?>(null)
     val activeTrack: StateFlow<TrailTrack?> = _activeTrack.asStateFlow()
 
@@ -77,8 +100,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _tileStyle = MutableStateFlow(OsmTileStyle.STANDARD_STREET)
     val tileStyle: StateFlow<OsmTileStyle> = _tileStyle.asStateFlow()
 
+    private val _obstacleVisibilityMode = MutableStateFlow(loadSavedObstacleMode())
+    private val _dynamicAlertRadiusMeters = MutableStateFlow(loadSavedDynamicRadiusMeters())
+
     private val _followMyLocation = MutableStateFlow(false)
     private val _recenterToken = MutableStateFlow(0)
+    private val _zoomInToken = MutableStateFlow(0)
+    private val _zoomOutToken = MutableStateFlow(0)
+    private val _focusPointState = MutableStateFlow<Pair<GeoPoint3D?, Int>>(null to 0)
+
+    private val _isImportingFromDrive = MutableStateFlow(false)
+    val isImportingFromDrive: StateFlow<Boolean> = _isImportingFromDrive.asStateFlow()
+
+    private val _routePlannerState = MutableStateFlow(RoutePlannerState())
+    val routePlannerState: StateFlow<RoutePlannerState> = _routePlannerState.asStateFlow()
 
     private val _rideProgress = MutableStateFlow(RideProgressStats())
     val rideProgress: StateFlow<RideProgressStats> = _rideProgress.asStateFlow()
@@ -110,25 +145,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         (room.teamObstacles + track?.predictedHazards.orEmpty()).distinctBy { it.id }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    val visibleObstacles: StateFlow<List<ObstacleAlert>> = combine(
+        allObstacles,
+        _obstacleVisibilityMode,
+        _dynamicAlertRadiusMeters,
+        locationTracker.latestReading,
+        _activeTrack
+    ) { obstacles, mode, radiusMeters, reading, track ->
+        val referencePoint = reading?.point ?: track?.points?.firstOrNull()
+        GeoMath.filterObstaclesForVisibility(
+            allObstacles = obstacles,
+            mode = mode,
+            referenceLocation = referencePoint,
+            dynamicRadiusMeters = radiusMeters.toDouble()
+        )
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private data class CameraControlState(
+        val followMyLocation: Boolean,
+        val recenterToken: Int,
+        val zoomInToken: Int,
+        val zoomOutToken: Int,
+        val focusPoint: GeoPoint3D?,
+        val focusPointToken: Int
+    )
+
+    private val cameraControlState = combine(
+        _followMyLocation,
+        _recenterToken,
+        _zoomInToken,
+        _zoomOutToken,
+        _focusPointState
+    ) { follow, recenter, zoomIn, zoomOut, (focusPt, focusTok) ->
+        CameraControlState(follow, recenter, zoomIn, zoomOut, focusPt, focusTok)
+    }
+
+    private val dynamicMapUiState = combine(
+        _activeDynamicMap,
+        _selectedRouteIndex,
+        _showAllMapRoutesOverview
+    ) { map, idx, overview ->
+        Triple(map, idx, overview)
+    }
+
     val mapRenderState: StateFlow<RideMapRenderState> = combine(
         combine(_engineKind, _tileStyle, _activeTrack) { e, t, tr -> Triple(e, t, tr) },
-        combine(locationTracker.latestReading, groupSyncManager.roomState, allObstacles) { loc, room, obs ->
-            Triple(loc?.point, room.members, obs)
+        combine(locationTracker.latestReading, groupSyncManager.roomState, visibleObstacles) { loc, room, visibleObs ->
+            Triple(loc?.point, room.members, visibleObs)
         },
-        combine(_photoRecords, _followMyLocation, _recenterToken) { photos, follow, token ->
-            Triple(photos, follow, token)
-        }
-    ) { (engine, style, track), (myPoint, members, obstacles), (photos, follow, token) ->
+        combine(_photoRecords, cameraControlState, _routePlannerState) { photos, cam, planner ->
+            Triple(photos, cam, planner)
+        },
+        combine(allObstacles, _obstacleVisibilityMode, _dynamicAlertRadiusMeters) { allObs, mode, radius ->
+            Triple(allObs.size, mode, radius)
+        },
+        dynamicMapUiState
+    ) { (engine, style, track), (myPoint, members, visibleObs), (photos, cam, planner), (totalObsCount, mode, radius), (dynMap, routeIdx, showOverview) ->
         RideMapRenderState(
             engineKind = engine,
             tileStyle = style,
+            activeDynamicMap = dynMap,
+            selectedRouteIndex = routeIdx,
+            showAllMapRoutesOverview = showOverview,
             activeTrack = track,
             myLocation = myPoint,
             groupMembers = members,
-            obstacles = obstacles,
+            obstacles = visibleObs,
+            totalObstacleCount = totalObsCount,
+            obstacleVisibilityMode = mode,
+            dynamicAlertRadiusMeters = radius,
+            plannedStartStop = planner.start,
+            plannedIntermediateStops = planner.intermediates,
+            plannedDestinationStop = planner.destination,
+            isPickingMapPoint = planner.isPickingOnMap,
             photoRecords = photos,
-            followMyLocation = follow,
-            recenterRequestToken = token
+            followMyLocation = cam.followMyLocation,
+            recenterRequestToken = cam.recenterToken,
+            zoomInRequestToken = cam.zoomInToken,
+            zoomOutRequestToken = cam.zoomOutToken,
+            focusPoint = cam.focusPoint,
+            focusPointToken = cam.focusPointToken
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, RideMapRenderState())
 
@@ -137,19 +233,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         crashDetector.startMonitoring()
         loadInitialData()
         observeGpsUpdates()
+        observeRideProgressUpdates()
+    }
+
+    private fun loadSavedObstacleMode(): ObstacleVisibilityMode {
+        val raw = prefs.getString(KEY_OBSTACLE_MODE, ObstacleVisibilityMode.DYNAMIC_NEARBY.name)
+        return ObstacleVisibilityMode.entries.firstOrNull { it.name == raw }
+            ?: ObstacleVisibilityMode.DYNAMIC_NEARBY
+    }
+
+    private fun loadSavedDynamicRadiusMeters(): Int {
+        val saved = prefs.getInt(KEY_DYNAMIC_RADIUS_METERS, DEFAULT_DYNAMIC_RADIUS_METERS)
+        return if (saved in ALLOWED_DYNAMIC_RADII_METERS) saved else DEFAULT_DYNAMIC_RADIUS_METERS
     }
 
     private fun loadInitialData() {
         viewModelScope.launch(Dispatchers.IO) {
             _photoRecords.value = localDb.loadPhotoRecords()
             _savedBuddies.value = localDb.loadBuddies()
+            _savedDynamicMaps.value = localDb.loadSavedDynamicMaps()
 
             // Nạp sẵn cung mẫu Đèo Prenn - Đà Lạt để mở app lần đầu có ngay bản đồ chia cao độ & cảnh báo cua gắt
             if (_activeTrack.value == null) {
-                TrailFileParser.loadSampleDalatTrack(appContext)
-                    .onSuccess { sample ->
-                        _activeTrack.value = sample
-                        recomputeProgressFromCurrentOrTrackStart(sample)
+                TrailFileParser.loadSampleDalatDynamicMap(appContext)
+                    .onSuccess { sampleMap ->
+                        applyDynamicTrailMap(
+                            map = sampleMap,
+                            saveOffline = false,
+                            autoPromptIfMultiRoute = false
+                        )
                     }
             }
         }
@@ -159,14 +271,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             locationTracker.latestReading.collect { reading ->
                 if (reading != null) {
-                    val stats = GeoMath.computeRideProgress(
-                        currentLocation = reading.point,
-                        speedKmh = reading.speedKmh,
-                        track = _activeTrack.value,
-                        allObstacles = allObstacles.value
-                    )
-                    _rideProgress.value = stats
-
                     groupSyncManager.publishMyLocation(
                         point = reading.point,
                         speedKmh = reading.speedKmh,
@@ -177,15 +281,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun recomputeProgressFromCurrentOrTrackStart(track: TrailTrack) {
-        val currentPt = locationTracker.latestReading.value?.point ?: track.points.firstOrNull() ?: return
-        val currentSpd = locationTracker.latestReading.value?.speedKmh ?: 0f
-        _rideProgress.value = GeoMath.computeRideProgress(
-            currentLocation = currentPt,
-            speedKmh = currentSpd,
-            track = track,
-            allObstacles = track.predictedHazards + roomState.value.teamObstacles
-        )
+    private fun observeRideProgressUpdates() {
+        viewModelScope.launch {
+            combine(
+                locationTracker.latestReading,
+                _activeTrack,
+                visibleObstacles,
+                _obstacleVisibilityMode,
+                _dynamicAlertRadiusMeters
+            ) { reading, track, obsForDisplay, mode, radiusMeters ->
+                val currentPt = reading?.point ?: track?.points?.firstOrNull()
+                if (currentPt == null) {
+                    RideProgressStats()
+                } else {
+                    val alertRadius = if (mode == ObstacleVisibilityMode.DYNAMIC_NEARBY) {
+                        radiusMeters.toDouble()
+                    } else {
+                        2_500.0
+                    }
+                    GeoMath.computeRideProgress(
+                        currentLocation = currentPt,
+                        speedKmh = reading?.speedKmh ?: 0f,
+                        track = track,
+                        allObstacles = obsForDisplay,
+                        upcomingAlertRadiusMeters = alertRadius
+                    )
+                }
+            }.collect { stats ->
+                _rideProgress.value = stats
+            }
+        }
     }
 
     fun startGpsTrackingIfPermitted() {
@@ -205,18 +330,182 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun applyDynamicTrailMap(
+        map: DynamicTrailMap,
+        saveOffline: Boolean,
+        autoPromptIfMultiRoute: Boolean
+    ) {
+        val firstRoute = map.routes.firstOrNull() ?: return
+        _activeDynamicMap.value = map
+        _selectedRouteIndex.value = 0
+        _showAllMapRoutesOverview.value = map.routes.size > 1
+        _activeTrack.value = firstRoute
+        _followMyLocation.value = false
+
+        if (roomState.value.isDemoBuddiesEnabled) {
+            groupSyncManager.setDemoBuddiesEnabled(true, firstRoute)
+        }
+        if (saveOffline) {
+            localDb.saveDynamicMap(map)
+            _savedDynamicMaps.value = localDb.loadSavedDynamicMaps()
+        }
+        if (autoPromptIfMultiRoute && map.routes.size > 1) {
+            _routeSelectorPromptToken.update { it + 1 }
+        }
+        if (!firstRoute.hasElevationData) {
+            triggerAutoElevationEnrichmentForActiveRoute(silent = true)
+        }
+    }
+
+    fun selectDynamicRoute(index: Int, exitOverview: Boolean = true) {
+        val map = _activeDynamicMap.value ?: return
+        if (index !in map.routes.indices) return
+        val chosen = map.routes[index]
+        _selectedRouteIndex.value = index
+        if (exitOverview) {
+            _showAllMapRoutesOverview.value = false
+        }
+        _activeTrack.value = chosen
+        _followMyLocation.value = false
+        if (roomState.value.isDemoBuddiesEnabled) {
+            groupSyncManager.setDemoBuddiesEnabled(true, chosen)
+        }
+        showMessage("Đang chọn tuyến ${index + 1}/${map.routes.size}: ${chosen.name} (${GeoMath.formatDistance(chosen.totalDistanceMeters)})")
+        if (!chosen.hasElevationData) {
+            triggerAutoElevationEnrichmentForActiveRoute(silent = true)
+        }
+    }
+
+    fun setShowAllMapRoutesOverview(enabled: Boolean) {
+        _showAllMapRoutesOverview.value = enabled
+    }
+
+    fun openSavedDynamicMap(map: DynamicTrailMap) {
+        viewModelScope.launch(Dispatchers.IO) {
+            applyDynamicTrailMap(
+                map = map,
+                saveOffline = false,
+                autoPromptIfMultiRoute = map.routes.size > 1
+            )
+            showMessage("Đã mở bản đồ động offline: ${map.title} (${map.routes.size} tuyến)")
+        }
+    }
+
+    fun deleteSavedDynamicMap(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            localDb.deleteDynamicMap(id)
+            _savedDynamicMaps.value = localDb.loadSavedDynamicMaps()
+            showMessage("Đã xóa bản đồ động khỏi thư viện máy")
+        }
+    }
+
+    fun enrichSelectedRouteElevation() {
+        triggerAutoElevationEnrichmentForActiveRoute(silent = false)
+    }
+
+    private fun triggerAutoElevationEnrichmentForActiveRoute(silent: Boolean) {
+        val map = _activeDynamicMap.value ?: return
+        val idx = _selectedRouteIndex.value
+        val track = map.routes.getOrNull(idx) ?: return
+        if (_isEnrichingElevation.value) return
+
+        _isEnrichingElevation.value = true
+        viewModelScope.launch {
+            PlaceSearchAndRoutingService.enrichTrackWithRealElevation(track)
+                .onSuccess { enriched ->
+                    val latestMap = _activeDynamicMap.value
+                    if (latestMap != null && latestMap.id == map.id && idx in latestMap.routes.indices) {
+                        val updatedRoutes = latestMap.routes.toMutableList()
+                        updatedRoutes[idx] = enriched
+                        val updatedMap = latestMap.copy(routes = updatedRoutes)
+                        _activeDynamicMap.value = updatedMap
+                        if (_selectedRouteIndex.value == idx) {
+                            _activeTrack.value = enriched
+                        }
+                        if (_savedDynamicMaps.value.any { it.id == updatedMap.id }) {
+                            localDb.saveDynamicMap(updatedMap)
+                            _savedDynamicMaps.value = localDb.loadSavedDynamicMaps()
+                        }
+                        if (!silent && enriched.hasElevationData) {
+                            showMessage("Đã nạp cao độ 4 màu cho '${enriched.name}' (đỉnh ${enriched.maxAltitudeMeters.toInt()}m)")
+                        }
+                    }
+                }
+                .onFailure {
+                    if (!silent) {
+                        showMessage("Chưa tải được cao độ trực tuyến (kiểm tra kết nối mạng)")
+                    }
+                }
+            _isEnrichingElevation.value = false
+        }
+    }
+
+    /**
+     * Đẩy tuyến đang chọn (từ KMZ/KML/GPX) sang Trình lập lộ trình để người dùng có thể
+     * thêm/bớt điểm dừng ở giữa linh hoạt giống Google Maps.
+     */
+    fun sendActiveRouteToRoutePlanner() {
+        val track = _activeTrack.value ?: return
+        if (track.points.size < 2) return
+        val startPt = track.points.first()
+        val endPt = track.points.last()
+
+        val middleStops = buildList {
+            if (track.points.size >= 8) {
+                val sampleFractions = if (track.totalDistanceMeters >= 15_000.0) {
+                    listOf(0.33, 0.66)
+                } else {
+                    listOf(0.5)
+                }
+                sampleFractions.forEachIndexed { idx, frac ->
+                    val pt = track.points[(track.points.lastIndex * frac).toInt().coerceIn(1, track.points.lastIndex - 1)]
+                    add(
+                        RouteStop(
+                            id = UUID.randomUUID().toString(),
+                            name = "Điểm giữa ${idx + 1} (${track.name.take(18)})",
+                            subtitle = "Trích từ tuyến đã chọn",
+                            point = pt
+                        )
+                    )
+                }
+            }
+        }
+
+        _routePlannerState.value = RoutePlannerState(
+            start = RouteStop(
+                id = UUID.randomUUID().toString(),
+                name = "Đầu tuyến: ${track.name}",
+                subtitle = String.format(java.util.Locale.US, "%.5f, %.5f", startPt.latitude, startPt.longitude),
+                point = startPt
+            ),
+            intermediates = middleStops,
+            destination = RouteStop(
+                id = UUID.randomUUID().toString(),
+                name = "Cuối tuyến: ${track.name}",
+                subtitle = String.format(java.util.Locale.US, "%.5f, %.5f", endPt.latitude, endPt.longitude),
+                point = endPt
+            ),
+            activeTarget = RoutePickTarget.INTERMEDIATE
+        )
+        showMessage("Đã chuyển tuyến '${track.name}' sang Trình lập lộ trình — bạn có thể thêm/sửa điểm ở giữa!")
+    }
+
     fun importTrailFileFromUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
-            TrailFileParser.parseFromUri(appContext, uri)
-                .onSuccess { parsed ->
-                    _activeTrack.value = parsed
-                    _followMyLocation.value = false
-                    recomputeProgressFromCurrentOrTrackStart(parsed)
-                    if (roomState.value.isDemoBuddiesEnabled) {
-                        groupSyncManager.setDemoBuddiesEnabled(true, parsed)
+            TrailFileParser.parseToDynamicMapFromUri(appContext, uri)
+                .onSuccess { dynamicMap ->
+                    applyDynamicTrailMap(
+                        map = dynamicMap,
+                        saveOffline = true,
+                        autoPromptIfMultiRoute = true
+                    )
+                    val polygonNote = if (dynamicMap.ignoredPolygonCount > 0) {
+                        " • đã bỏ ${dynamicMap.ignoredPolygonCount} vùng vòng lặp"
+                    } else {
+                        ""
                     }
                     showMessage(
-                        "Đã nạp ${parsed.format.name}: ${parsed.name} (${GeoMath.formatDistance(parsed.totalDistanceMeters)})"
+                        "Đã convert ${dynamicMap.sourceFormat.badgeVn} -> Dynamic Map: ${dynamicMap.routes.size} tuyến con$polygonNote"
                     )
                 }
                 .onFailure { err ->
@@ -225,15 +514,357 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun importTrailFromGoogleDriveLink(rawLink: String, onSuccess: () -> Unit = {}) {
+        if (_isImportingFromDrive.value) return
+        val trimmed = rawLink.trim()
+        if (trimmed.isEmpty()) {
+            showMessage("Vui lòng dán link Google Drive hoặc link file GPX/KML/KMZ")
+            return
+        }
+        _isImportingFromDrive.value = true
+        viewModelScope.launch {
+            GoogleDriveTrailImporter.downloadAndConvertToDynamicMap(trimmed)
+                .onSuccess { dynamicMap ->
+                    applyDynamicTrailMap(
+                        map = dynamicMap,
+                        saveOffline = true,
+                        autoPromptIfMultiRoute = true
+                    )
+                    showMessage(
+                        "Đã nạp từ Google Drive: ${dynamicMap.title} (${dynamicMap.routes.size} tuyến con)"
+                    )
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    showMessage(err.localizedMessage ?: "Không tải được bản đồ từ Google Drive")
+                }
+            _isImportingFromDrive.value = false
+        }
+    }
+
     fun reloadSampleDalatRoute() {
         viewModelScope.launch(Dispatchers.IO) {
-            TrailFileParser.loadSampleDalatTrack(appContext).onSuccess { sample ->
-                _activeTrack.value = sample
-                _followMyLocation.value = false
-                recomputeProgressFromCurrentOrTrackStart(sample)
+            TrailFileParser.loadSampleDalatDynamicMap(appContext).onSuccess { sampleMap ->
+                applyDynamicTrailMap(
+                    map = sampleMap,
+                    saveOffline = false,
+                    autoPromptIfMultiRoute = false
+                )
                 showMessage("Đã nạp cung mẫu Đèo Prenn - Đà Lạt")
             }
         }
+    }
+
+    fun zoomInMap() {
+        _zoomInToken.update { it + 1 }
+    }
+
+    fun zoomOutMap() {
+        _zoomOutToken.update { it + 1 }
+    }
+
+    private fun focusMapOn(point: GeoPoint3D) {
+        _followMyLocation.value = false
+        _focusPointState.update { (_, token) -> point to (token + 1) }
+    }
+
+    // --- Lập lộ trình & Tìm kiếm địa điểm (Điểm đầu → Điểm giữa → Điểm cuối) ---
+
+    fun updateRouteSearchQuery(query: String) {
+        _routePlannerState.update { it.copy(searchQuery = query, errorMessage = null) }
+    }
+
+    fun searchPlacesForRoute(queryOverride: String? = null) {
+        val query = (queryOverride ?: _routePlannerState.value.searchQuery).trim()
+        if (query.length < 2) {
+            _routePlannerState.update {
+                it.copy(searchResults = emptyList(), errorMessage = "Nhập ít nhất 2 ký tự tên địa điểm hoặc tọa độ (lat, lon)")
+            }
+            return
+        }
+        _routePlannerState.update { it.copy(searchQuery = query, isSearching = true, errorMessage = null) }
+        val bias = locationTracker.latestReading.value?.point ?: _activeTrack.value?.points?.firstOrNull()
+        viewModelScope.launch {
+            PlaceSearchAndRoutingService.searchPlaces(query, bias)
+                .onSuccess { results ->
+                    _routePlannerState.update {
+                        it.copy(
+                            searchResults = results,
+                            isSearching = false,
+                            errorMessage = if (results.isEmpty()) "Không tìm thấy địa điểm phù hợp cho '$query'" else null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _routePlannerState.update {
+                        it.copy(
+                            isSearching = false,
+                            errorMessage = "Lỗi tìm kiếm: ${err.localizedMessage ?: "Kiểm tra kết nối mạng"}"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun selectRoutePickTarget(target: RoutePickTarget, intermediateIndex: Int? = null) {
+        _routePlannerState.update {
+            it.copy(
+                activeTarget = target,
+                activeIntermediateIndex = intermediateIndex,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun assignPlaceToActiveTarget(place: PlaceSearchResult) {
+        val stop = RouteStop(
+            id = UUID.randomUUID().toString(),
+            name = place.name,
+            subtitle = place.displayAddress,
+            point = place.point
+        )
+        applyStopToActiveTarget(stop)
+        focusMapOn(place.point)
+    }
+
+    fun useMyLocationAsStart() {
+        val myPoint = locationTracker.latestReading.value?.point
+            ?: _rideProgress.value.currentLocation
+        if (myPoint == null) {
+            showMessage("Chưa có tọa độ GPS hiện tại. Hãy tìm kiếm hoặc chấm trực tiếp lên bản đồ.")
+            return
+        }
+        val stop = RouteStop(
+            id = UUID.randomUUID().toString(),
+            name = "Vị trí hiện tại của tôi",
+            subtitle = String.format(java.util.Locale.US, "%.5f, %.5f", myPoint.latitude, myPoint.longitude),
+            point = myPoint
+        )
+        _routePlannerState.update { current ->
+            val nextTarget = if (current.destination == null) {
+                RoutePickTarget.DESTINATION
+            } else {
+                current.activeTarget
+            }
+            current.copy(
+                start = stop,
+                activeTarget = nextTarget,
+                activeIntermediateIndex = null,
+                errorMessage = null
+            )
+        }
+        focusMapOn(myPoint)
+    }
+
+    fun startAddingIntermediateStop() {
+        _routePlannerState.update {
+            it.copy(
+                activeTarget = RoutePickTarget.INTERMEDIATE,
+                activeIntermediateIndex = null,
+                searchQuery = "",
+                searchResults = emptyList(),
+                errorMessage = null
+            )
+        }
+    }
+
+    fun removeIntermediateStop(index: Int) {
+        _routePlannerState.update { current ->
+            if (index !in current.intermediates.indices) return@update current
+            val updated = current.intermediates.toMutableList().apply { removeAt(index) }
+            val nextActiveIdx = when (val activeIdx = current.activeIntermediateIndex) {
+                null -> null
+                index -> null
+                else -> if (activeIdx > index) activeIdx - 1 else activeIdx
+            }
+            current.copy(
+                intermediates = updated,
+                activeIntermediateIndex = nextActiveIdx
+            )
+        }
+    }
+
+    fun moveIntermediateStop(fromIndex: Int, toIndex: Int) {
+        _routePlannerState.update { current ->
+            if (fromIndex !in current.intermediates.indices || toIndex !in current.intermediates.indices) {
+                return@update current
+            }
+            val updated = current.intermediates.toMutableList()
+            val item = updated.removeAt(fromIndex)
+            updated.add(toIndex, item)
+            current.copy(intermediates = updated)
+        }
+    }
+
+    fun swapStartAndDestination() {
+        _routePlannerState.update { current ->
+            current.copy(
+                start = current.destination,
+                destination = current.start,
+                intermediates = current.intermediates.reversed()
+            )
+        }
+    }
+
+    fun startPickingOnMap(target: RoutePickTarget, intermediateIndex: Int? = null) {
+        _routePlannerState.update {
+            it.copy(
+                activeTarget = target,
+                activeIntermediateIndex = intermediateIndex,
+                isPickingOnMap = true,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun cancelPickingOnMap() {
+        _routePlannerState.update { it.copy(isPickingOnMap = false) }
+    }
+
+    fun onMapTappedAt(point: GeoPoint3D) {
+        if (!_routePlannerState.value.isPickingOnMap) return
+        val stopId = UUID.randomUUID().toString()
+        val coordLabel = String.format(java.util.Locale.US, "%.4f, %.4f", point.latitude, point.longitude)
+        val initialStop = RouteStop(
+            id = stopId,
+            name = "Điểm $coordLabel",
+            subtitle = "Đã chọn trên bản đồ",
+            point = point
+        )
+        applyStopToActiveTarget(initialStop, closeMapPick = true)
+
+        // Tự động tra tên địa danh dễ đọc cho điểm vừa chấm trên bản đồ
+        viewModelScope.launch {
+            val resolvedName = PlaceSearchAndRoutingService.reverseGeocodeShortName(point)
+            _routePlannerState.update { current ->
+                current.copy(
+                    start = current.start?.let { if (it.id == stopId) it.copy(name = resolvedName) else it },
+                    destination = current.destination?.let { if (it.id == stopId) it.copy(name = resolvedName) else it },
+                    intermediates = current.intermediates.map {
+                        if (it.id == stopId) it.copy(name = resolvedName) else it
+                    }
+                )
+            }
+        }
+    }
+
+    private fun applyStopToActiveTarget(stop: RouteStop, closeMapPick: Boolean = false) {
+        _routePlannerState.update { current ->
+            when (current.activeTarget) {
+                RoutePickTarget.START -> current.copy(
+                    start = stop,
+                    activeTarget = if (current.destination == null) RoutePickTarget.DESTINATION else RoutePickTarget.START,
+                    activeIntermediateIndex = null,
+                    isPickingOnMap = if (closeMapPick) false else current.isPickingOnMap,
+                    searchQuery = "",
+                    searchResults = emptyList(),
+                    errorMessage = null
+                )
+                RoutePickTarget.DESTINATION -> current.copy(
+                    destination = stop,
+                    activeIntermediateIndex = null,
+                    isPickingOnMap = if (closeMapPick) false else current.isPickingOnMap,
+                    searchQuery = "",
+                    searchResults = emptyList(),
+                    errorMessage = null
+                )
+                RoutePickTarget.INTERMEDIATE -> {
+                    val updatedList = current.intermediates.toMutableList()
+                    val idx = current.activeIntermediateIndex
+                    if (idx != null && idx in updatedList.indices) {
+                        updatedList[idx] = stop
+                    } else {
+                        updatedList.add(stop)
+                    }
+                    current.copy(
+                        intermediates = updatedList,
+                        activeTarget = if (current.destination == null) RoutePickTarget.DESTINATION else RoutePickTarget.INTERMEDIATE,
+                        activeIntermediateIndex = null,
+                        isPickingOnMap = if (closeMapPick) false else current.isPickingOnMap,
+                        searchQuery = "",
+                        searchResults = emptyList(),
+                        errorMessage = null
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearPlannedRoute() {
+        _routePlannerState.value = RoutePlannerState()
+    }
+
+    fun buildAndApplyPlannedRoute(onSuccess: () -> Unit = {}) {
+        val current = _routePlannerState.value
+        if (current.isBuildingRoute) return
+        val stops = current.allOrderedStops
+        if (current.start == null || current.destination == null || stops.size < 2) {
+            _routePlannerState.update {
+                it.copy(errorMessage = "Hãy chọn đủ Điểm đầu và Điểm cuối hành trình trước khi lập tuyến.")
+            }
+            return
+        }
+
+        _routePlannerState.update { it.copy(isBuildingRoute = true, errorMessage = null) }
+        viewModelScope.launch {
+            PlaceSearchAndRoutingService.buildRouteTrack(stops)
+                .onSuccess { track ->
+                    val dynamicMap = DynamicTrailMap(
+                        id = track.id,
+                        title = track.name,
+                        sourceFormat = track.format,
+                        routes = listOf(track),
+                        sharedWaypoints = track.waypoints
+                    )
+                    applyDynamicTrailMap(
+                        map = dynamicMap,
+                        saveOffline = true,
+                        autoPromptIfMultiRoute = false
+                    )
+                    _routePlannerState.update { it.copy(isBuildingRoute = false, isPickingOnMap = false) }
+                    showMessage(
+                        "Đã lập lộ trình: ${track.name} (${GeoMath.formatDistance(track.totalDistanceMeters)})"
+                    )
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    _routePlannerState.update {
+                        it.copy(
+                            isBuildingRoute = false,
+                            errorMessage = err.localizedMessage ?: "Không thể lập tuyến đường."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun setObstacleVisibilityMode(mode: ObstacleVisibilityMode) {
+        _obstacleVisibilityMode.value = mode
+        prefs.edit().putString(KEY_OBSTACLE_MODE, mode.name).apply()
+        val message = when (mode) {
+            ObstacleVisibilityMode.DYNAMIC_NEARBY ->
+                "Cảnh báo đường: Động (chỉ hiện khi cách ≤ ${GeoMath.formatShortRadius(_dynamicAlertRadiusMeters.value)})"
+            ObstacleVisibilityMode.SHOW_ALL ->
+                "Cảnh báo đường: Hiện tất cả (${allObstacles.value.size} điểm)"
+            ObstacleVisibilityMode.OFF ->
+                "Đã tắt cảnh báo trên đường (vẫn giữ tín hiệu SOS khẩn cấp)"
+        }
+        showMessage(message)
+    }
+
+    fun setDynamicAlertRadiusMeters(radiusMeters: Int) {
+        val normalized = if (radiusMeters in ALLOWED_DYNAMIC_RADII_METERS) {
+            radiusMeters
+        } else {
+            DEFAULT_DYNAMIC_RADIUS_METERS
+        }
+        _dynamicAlertRadiusMeters.value = normalized
+        prefs.edit().putInt(KEY_DYNAMIC_RADIUS_METERS, normalized).apply()
+        if (_obstacleVisibilityMode.value != ObstacleVisibilityMode.DYNAMIC_NEARBY) {
+            _obstacleVisibilityMode.value = ObstacleVisibilityMode.DYNAMIC_NEARBY
+            prefs.edit().putString(KEY_OBSTACLE_MODE, ObstacleVisibilityMode.DYNAMIC_NEARBY.name).apply()
+        }
+        showMessage("Cảnh báo động: hiện khi tới gần ≤ ${GeoMath.formatShortRadius(normalized)}")
     }
 
     fun toggleOsmTileStyle() {
@@ -400,5 +1031,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         crashDetector.stopMonitoring()
         systemHealthMonitor.stop()
         groupSyncManager.leaveRoom()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "trail_companion_prefs"
+        private const val KEY_OBSTACLE_MODE = "obstacle_visibility_mode"
+        private const val KEY_DYNAMIC_RADIUS_METERS = "dynamic_alert_radius_meters"
+        const val DEFAULT_DYNAMIC_RADIUS_METERS = 1_000
+        val ALLOWED_DYNAMIC_RADII_METERS = listOf(300, 500, 1_000, 2_000)
     }
 }

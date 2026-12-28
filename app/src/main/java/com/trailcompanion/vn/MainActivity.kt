@@ -60,6 +60,11 @@ class MainActivity : ComponentActivity() {
                 val savedBuddies by viewModel.savedBuddies.collectAsStateWithLifecycle()
                 val isCapturingPhoto by viewModel.isCapturingPhoto.collectAsStateWithLifecycle()
                 val isBgServiceActive by viewModel.isBackgroundServiceActive.collectAsStateWithLifecycle()
+                val isImportingFromDrive by viewModel.isImportingFromDrive.collectAsStateWithLifecycle()
+                val isEnrichingElevation by viewModel.isEnrichingElevation.collectAsStateWithLifecycle()
+                val savedDynamicMaps by viewModel.savedDynamicMaps.collectAsStateWithLifecycle()
+                val routeSelectorPromptToken by viewModel.routeSelectorPromptToken.collectAsStateWithLifecycle()
+                val routePlannerState by viewModel.routePlannerState.collectAsStateWithLifecycle()
                 val bannerMsg by viewModel.toastBanner.collectAsStateWithLifecycle()
 
                 var selectedTab by remember { mutableIntStateOf(0) }
@@ -152,16 +157,78 @@ class MainActivity : ComponentActivity() {
                                 rideProgress = rideProgress,
                                 safetyState = safetyState,
                                 healthState = healthState,
+                                isImportingFromDrive = isImportingFromDrive,
+                                isEnrichingElevation = isEnrichingElevation,
+                                savedDynamicMaps = savedDynamicMaps,
+                                routeSelectorPromptToken = routeSelectorPromptToken,
+                                routePlannerState = routePlannerState,
                                 onPickTrailFile = {
                                     openTrailFileLauncher.launch(arrayOf("*/*"))
                                 },
+                                onImportFromGoogleDriveLink = { rawLink, onSuccess ->
+                                    viewModel.importTrailFromGoogleDriveLink(rawLink, onSuccess)
+                                },
+                                onOpenSavedDynamicMap = { map ->
+                                    viewModel.openSavedDynamicMap(map)
+                                },
+                                onDeleteSavedDynamicMap = { id ->
+                                    viewModel.deleteSavedDynamicMap(id)
+                                },
+                                onSelectDynamicRoute = { idx ->
+                                    viewModel.selectDynamicRoute(idx)
+                                },
+                                onToggleShowAllRoutesOverview = { enabled ->
+                                    viewModel.setShowAllMapRoutesOverview(enabled)
+                                },
+                                onEnrichSelectedRouteElevation = {
+                                    viewModel.enrichSelectedRouteElevation()
+                                },
+                                onSendActiveRouteToRoutePlanner = {
+                                    viewModel.sendActiveRouteToRoutePlanner()
+                                },
                                 onReloadSampleTrack = { viewModel.reloadSampleDalatRoute() },
                                 onToggleTileStyle = { viewModel.toggleOsmTileStyle() },
+                                onSelectObstacleVisibilityMode = { mode ->
+                                    viewModel.setObstacleVisibilityMode(mode)
+                                },
+                                onSelectDynamicAlertRadius = { radiusMeters ->
+                                    viewModel.setDynamicAlertRadiusMeters(radiusMeters)
+                                },
                                 onSwitchToOsmDroid = {
                                     viewModel.setMapEngineKind(MapEngineKind.OSMDROID_2D)
                                 },
                                 onMapDraggedByUser = { viewModel.onMapDraggedByUser() },
+                                onMapSingleTap = { point -> viewModel.onMapTappedAt(point) },
                                 onRecenterLocation = { viewModel.recenterOnMyLocation() },
+                                onZoomIn = { viewModel.zoomInMap() },
+                                onZoomOut = { viewModel.zoomOutMap() },
+                                onRouteSearchQueryChange = { q -> viewModel.updateRouteSearchQuery(q) },
+                                onRunRouteSearch = { viewModel.searchPlacesForRoute() },
+                                onSelectRouteTarget = { target, idx ->
+                                    viewModel.selectRoutePickTarget(target, idx)
+                                },
+                                onSelectPlaceResult = { place ->
+                                    viewModel.assignPlaceToActiveTarget(place)
+                                },
+                                onUseMyLocationAsStart = { viewModel.useMyLocationAsStart() },
+                                onAddIntermediateStop = { viewModel.startAddingIntermediateStop() },
+                                onRemoveIntermediateStop = { idx ->
+                                    viewModel.removeIntermediateStop(idx)
+                                },
+                                onMoveIntermediateStop = { from, to ->
+                                    viewModel.moveIntermediateStop(from, to)
+                                },
+                                onSwapStartAndDestination = {
+                                    viewModel.swapStartAndDestination()
+                                },
+                                onStartPickingOnMap = { target, idx ->
+                                    viewModel.startPickingOnMap(target, idx)
+                                },
+                                onCancelPickingOnMap = { viewModel.cancelPickingOnMap() },
+                                onClearPlannedRoute = { viewModel.clearPlannedRoute() },
+                                onBuildPlannedRoute = { onSuccess ->
+                                    viewModel.buildAndApplyPlannedRoute(onSuccess)
+                                },
                                 onReportObstacle = { type, note ->
                                     viewModel.reportObstacleAtCurrentPosition(type, note)
                                 },

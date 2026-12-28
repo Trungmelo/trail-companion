@@ -1,9 +1,12 @@
 package com.trailcompanion.vn.map.contract
 
 import com.trailcompanion.vn.core.model.CapturedPhotoRecord
+import com.trailcompanion.vn.core.model.DynamicTrailMap
 import com.trailcompanion.vn.core.model.GeoPoint3D
 import com.trailcompanion.vn.core.model.GroupMember
 import com.trailcompanion.vn.core.model.ObstacleAlert
+import com.trailcompanion.vn.core.model.ObstacleVisibilityMode
+import com.trailcompanion.vn.core.model.RouteStop
 import com.trailcompanion.vn.core.model.TrailTrack
 
 /**
@@ -31,11 +34,25 @@ enum class OsmTileStyle(val labelVn: String) {
 data class RideMapRenderState(
     val engineKind: MapEngineKind = MapEngineKind.OSMDROID_2D,
     val tileStyle: OsmTileStyle = OsmTileStyle.STANDARD_STREET,
+    val activeDynamicMap: DynamicTrailMap? = null,
+    val selectedRouteIndex: Int = 0,
+    val showAllMapRoutesOverview: Boolean = false,
     val activeTrack: TrailTrack? = null,
     val myLocation: GeoPoint3D? = null,
     val groupMembers: List<GroupMember> = emptyList(),
     val obstacles: List<ObstacleAlert> = emptyList(),
+    val totalObstacleCount: Int = 0,
+    val obstacleVisibilityMode: ObstacleVisibilityMode = ObstacleVisibilityMode.DYNAMIC_NEARBY,
+    val dynamicAlertRadiusMeters: Int = 1_000,
+    val plannedStartStop: RouteStop? = null,
+    val plannedIntermediateStops: List<RouteStop> = emptyList(),
+    val plannedDestinationStop: RouteStop? = null,
+    val isPickingMapPoint: Boolean = false,
     val photoRecords: List<CapturedPhotoRecord> = emptyList(),
     val followMyLocation: Boolean = true,
-    val recenterRequestToken: Int = 0
+    val recenterRequestToken: Int = 0,
+    val zoomInRequestToken: Int = 0,
+    val zoomOutRequestToken: Int = 0,
+    val focusPoint: GeoPoint3D? = null,
+    val focusPointToken: Int = 0
 )

@@ -73,16 +73,21 @@ data class TrailWaypoint(
     val point: GeoPoint3D
 )
 
-enum class TrailFormat {
-    GPX, KML, KMZ
+enum class TrailFormat(val badgeVn: String) {
+    GPX("GPX"),
+    KML("KML"),
+    KMZ("KMZ"),
+    ROUTE("LỘ TRÌNH")
 }
 
 data class TrailTrack(
     val id: String,
     val name: String,
     val description: String,
+    val folderName: String = "",
     val format: TrailFormat,
     val points: List<GeoPoint3D>,
+    val segments: List<List<GeoPoint3D>> = if (points.size >= 2) listOf(points) else emptyList(),
     val waypoints: List<TrailWaypoint>,
     val coloredSegments: List<ColoredTrackSegment>,
     val predictedHazards: List<ObstacleAlert>,
@@ -90,7 +95,44 @@ data class TrailTrack(
     val minAltitudeMeters: Double,
     val maxAltitudeMeters: Double,
     val totalAscentMeters: Double,
-    val totalDescentMeters: Double
+    val totalDescentMeters: Double,
+    val hasElevationData: Boolean = false
+)
+
+/**
+ * Gói bản đồ động chuẩn của ứng dụng sau khi convert từ file .KMZ / .KML / .GPX:
+ * - Tách riêng từng route con (Folder / Placemark / Track), không gộp phẳng và không nối vòng loop.
+ * - Lưu dạng JSON gọn nhẹ offline trong SQLite để mở lại tức thì.
+ */
+data class DynamicTrailMap(
+    val id: String,
+    val title: String,
+    val sourceFormat: TrailFormat,
+    val routes: List<TrailTrack>,
+    val sharedWaypoints: List<TrailWaypoint> = emptyList(),
+    val ignoredPolygonCount: Int = 0,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class DynamicRouteSnapshot(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val folderName: String = "",
+    val segments: List<List<GeoPoint3D>>,
+    val waypoints: List<TrailWaypoint> = emptyList()
+)
+
+@Serializable
+data class DynamicTrailMapSnapshot(
+    val id: String,
+    val title: String,
+    val sourceFormatName: String,
+    val routes: List<DynamicRouteSnapshot>,
+    val sharedWaypoints: List<TrailWaypoint> = emptyList(),
+    val ignoredPolygonCount: Int = 0,
+    val createdAtMs: Long = System.currentTimeMillis()
 )
 
 @Serializable
@@ -109,6 +151,30 @@ enum class ObstacleType(val titleVn: String, val badgeText: String) {
 enum class ObstacleSource {
     AUTO_PREDICTED_FROM_MAP,
     TEAMMATE_REPORTED
+}
+
+/**
+ * Chế độ hiển thị các cảnh báo trên đường (khúc cua gắt, dốc cao, sạt lở, ổ gà...):
+ * - DYNAMIC_NEARBY: Tự động (Dynamic) — chỉ hiện cảnh báo khi người dùng tới gần trong bán kính đã chọn.
+ * - SHOW_ALL: Luôn hiển thị toàn bộ cảnh báo dọc cung đường.
+ * - OFF: Ẩn cảnh báo thường trên đường để bản đồ thoáng (vẫn giữ tín hiệu SOS khẩn cấp).
+ */
+enum class ObstacleVisibilityMode(
+    val titleVn: String,
+    val descriptionVn: String
+) {
+    DYNAMIC_NEARBY(
+        titleVn = "Động (Tới gần mới hiện)",
+        descriptionVn = "Chỉ hiện cảnh báo trên đường khi bạn tiến tới gần trong bán kính đã chọn để bản đồ thoáng hơn."
+    ),
+    SHOW_ALL(
+        titleVn = "Hiện tất cả cảnh báo",
+        descriptionVn = "Luôn hiển thị toàn bộ khúc cua gắt, dốc cao và chướng ngại vật dọc cung đường."
+    ),
+    OFF(
+        titleVn = "Tắt cảnh báo trên đường",
+        descriptionVn = "Ẩn các ghim và băng nhắc cảnh báo thường trên đường (vẫn giữ tín hiệu SOS khẩn cấp)."
+    )
 }
 
 @Serializable
@@ -222,3 +288,55 @@ data class SystemHealthState(
     val showGiantLowBatteryPopup: Boolean = false,
     val showGiantLostSignalPopup: Boolean = false
 )
+
+/**
+ * Kết quả tìm kiếm địa điểm (Nominatim OSM hoặc tọa độ trực tiếp).
+ */
+@Serializable
+data class PlaceSearchResult(
+    val id: String,
+    val name: String,
+    val displayAddress: String,
+    val point: GeoPoint3D
+)
+
+/**
+ * Một điểm dừng trong hành trình (Điểm đầu, Điểm dừng ở giữa, hoặc Điểm cuối).
+ */
+@Serializable
+data class RouteStop(
+    val id: String,
+    val name: String,
+    val subtitle: String = "",
+    val point: GeoPoint3D
+)
+
+enum class RoutePickTarget {
+    START,
+    INTERMEDIATE,
+    DESTINATION
+}
+
+/**
+ * Trạng thái trình lập lộ trình giống Google Maps (Điểm đầu → nhiều điểm ở giữa → Điểm cuối).
+ */
+data class RoutePlannerState(
+    val start: RouteStop? = null,
+    val intermediates: List<RouteStop> = emptyList(),
+    val destination: RouteStop? = null,
+    val searchQuery: String = "",
+    val searchResults: List<PlaceSearchResult> = emptyList(),
+    val isSearching: Boolean = false,
+    val isBuildingRoute: Boolean = false,
+    val activeTarget: RoutePickTarget = RoutePickTarget.DESTINATION,
+    val activeIntermediateIndex: Int? = null,
+    val isPickingOnMap: Boolean = false,
+    val errorMessage: String? = null
+) {
+    val allOrderedStops: List<RouteStop>
+        get() = buildList {
+            start?.let { add(it) }
+            addAll(intermediates)
+            destination?.let { add(it) }
+        }
+}

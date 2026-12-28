@@ -6,6 +6,9 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.trailcompanion.vn.core.model.CapturedPhotoRecord
 import com.trailcompanion.vn.core.model.ContactBuddy
+import com.trailcompanion.vn.core.model.DynamicTrailMap
+import com.trailcompanion.vn.core.model.DynamicTrailMapSnapshot
+import com.trailcompanion.vn.parser.TrailFileParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -23,9 +26,10 @@ data class QueuedMqttPacket(
  * - Hàng đợi Offline (Outbox) gửi bù tọa độ/cảnh báo khi có sóng lại
  * - Nhật ký ảnh chụp kèm tọa độ, cao độ & nhãn AI
  * - Danh sách bạn đồng hành lưu từ Danh bạ
+ * - Thư viện Bản đồ Động (DynamicTrailMap) đã convert từ KMZ/KML/GPX để mở lại tức thì offline
  */
 class LocalStoreDatabase(context: Context) :
-    SQLiteOpenHelper(context, "trail_companion_vn.db", null, 1) {
+    SQLiteOpenHelper(context, "trail_companion_vn.db", null, 2) {
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -52,20 +56,38 @@ class LocalStoreDatabase(context: Context) :
         )
         db.execSQL(
             """
-            CREATE TABLE contact_buddies (
+            CREATE TABLE IF NOT EXISTS contact_buddies (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 phone TEXT NOT NULL
             )
             """.trimIndent()
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS dynamic_maps (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS offline_outbox")
-        db.execSQL("DROP TABLE IF EXISTS captured_photos")
-        db.execSQL("DROP TABLE IF EXISTS contact_buddies")
-        onCreate(db)
+        if (oldVersion < 2) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS dynamic_maps (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+        }
     }
 
     suspend fun enqueueOfflinePacket(topic: String, encryptedPayload: String, retained: Boolean) =
@@ -182,5 +204,49 @@ class LocalStoreDatabase(context: Context) :
 
     suspend fun deleteBuddy(id: String) = withContext(Dispatchers.IO) {
         writableDatabase.delete("contact_buddies", "id = ?", arrayOf(id))
+    }
+
+    suspend fun saveDynamicMap(map: DynamicTrailMap) = withContext(Dispatchers.IO) {
+        val snapshot = TrailFileParser.toSnapshot(map)
+        val values = ContentValues().apply {
+            put("id", map.id)
+            put("title", map.title)
+            put("payload_json", json.encodeToString(snapshot))
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict(
+            "dynamic_maps",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+        // Giữ tối đa 20 bản đồ động gần nhất để giữ dung lượng bộ nhớ gọn nhẹ
+        writableDatabase.execSQL(
+            """
+            DELETE FROM dynamic_maps WHERE id NOT IN (
+                SELECT id FROM dynamic_maps ORDER BY updated_at DESC LIMIT 20
+            )
+            """.trimIndent()
+        )
+    }
+
+    suspend fun loadSavedDynamicMaps(): List<DynamicTrailMap> = withContext(Dispatchers.IO) {
+        val list = mutableListOf<DynamicTrailMap>()
+        readableDatabase.rawQuery(
+            "SELECT payload_json FROM dynamic_maps ORDER BY updated_at DESC",
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                runCatching {
+                    val snapshot = json.decodeFromString<DynamicTrailMapSnapshot>(cursor.getString(0))
+                    TrailFileParser.fromSnapshot(snapshot)
+                }.getOrNull()?.let { list.add(it) }
+            }
+        }
+        list
+    }
+
+    suspend fun deleteDynamicMap(id: String) = withContext(Dispatchers.IO) {
+        writableDatabase.delete("dynamic_maps", "id = ?", arrayOf(id))
     }
 }
