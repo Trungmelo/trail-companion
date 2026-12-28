@@ -44,10 +44,17 @@ class SystemHealthMonitor(
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val telephonyManager =
         context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+    private val prefs =
+        context.getSharedPreferences("trail_health_prefs", Context.MODE_PRIVATE)
 
     private var lowBatterySnoozedUntilMs: Long = 0L
     private var criticalTenPercentAlerted: Boolean = false
-    private var lostSignalSnoozedUntilMs: Long = 0L
+    private var isManualLowBatteryTestPopup: Boolean = false
+
+    // BUG-006: Chỉ hiện popup Mất sóng 1 lần cho mỗi đợt mất sóng (lưu bền qua cả lần restart app),
+    // chỉ đặt lại khi thiết bị thực sự có sóng/mạng trở lại.
+    private var lostSignalAcknowledgedForCurrentOutage: Boolean =
+        prefs.getBoolean(KEY_LOST_SIGNAL_ACK, false)
     private var signalDebounceJob: Job? = null
     private var isRegistered = false
 
@@ -78,10 +85,17 @@ class SystemHealthMonitor(
             }
 
             _healthState.update { current ->
+                val keepPopup = if (isManualLowBatteryTestPopup) {
+                    current.showGiantLowBatteryPopup
+                } else if (charging) {
+                    false
+                } else {
+                    current.showGiantLowBatteryPopup || shouldPopLowBattery
+                }
                 current.copy(
                     batteryPercent = pct,
                     isCharging = charging,
-                    showGiantLowBatteryPopup = if (charging) false else (current.showGiantLowBatteryPopup || shouldPopLowBattery)
+                    showGiantLowBatteryPopup = keepPopup
                 )
             }
         }
@@ -90,10 +104,12 @@ class SystemHealthMonitor(
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             signalDebounceJob?.cancel()
+            // Có mạng trở lại -> reset cờ để đợt mất sóng tiếp theo mới báo lại 1 lần
+            setLostSignalAcknowledged(false)
             _healthState.update {
                 it.copy(
                     hasNetworkConnection = true,
-                    showGiantLostSignalPopup = if (!it.isCellularOutOfService) false else it.showGiantLostSignalPopup
+                    showGiantLostSignalPopup = false
                 )
             }
             onNetworkRestored()
@@ -123,7 +139,9 @@ class SystemHealthMonitor(
 
         val hasNet = checkCurrentInternetAvailable()
         _healthState.update { it.copy(hasNetworkConnection = hasNet) }
-        if (!hasNet) {
+        if (hasNet) {
+            setLostSignalAcknowledged(false)
+        } else if (!lostSignalAcknowledgedForCurrentOutage) {
             scheduleLostSignalPopupCheck()
         }
 
@@ -144,16 +162,19 @@ class SystemHealthMonitor(
     }
 
     fun dismissLowBatteryPopupForTenMinutes() {
+        isManualLowBatteryTestPopup = false
         lowBatterySnoozedUntilMs = System.currentTimeMillis() + 10 * 60 * 1000L
         _healthState.update { it.copy(showGiantLowBatteryPopup = false) }
     }
 
     fun dismissLostSignalPopupForTenMinutes() {
-        lostSignalSnoozedUntilMs = System.currentTimeMillis() + 10 * 60 * 1000L
+        // Giữ nguyên tên hàm để tương thích nhưng ẩn hẳn cho đến khi có sóng lại (BUG-006)
+        setLostSignalAcknowledged(true)
         _healthState.update { it.copy(showGiantLostSignalPopup = false) }
     }
 
     fun triggerTestLowBatteryPopup() {
+        isManualLowBatteryTestPopup = true
         _healthState.update { it.copy(showGiantLowBatteryPopup = true) }
     }
 
@@ -161,17 +182,26 @@ class SystemHealthMonitor(
         _healthState.update { it.copy(showGiantLostSignalPopup = true) }
     }
 
+    private fun setLostSignalAcknowledged(ack: Boolean) {
+        lostSignalAcknowledgedForCurrentOutage = ack
+        runCatching { prefs.edit().putBoolean(KEY_LOST_SIGNAL_ACK, ack).apply() }
+    }
+
     private fun scheduleLostSignalPopupCheck() {
+        if (lostSignalAcknowledgedForCurrentOutage) return
         signalDebounceJob?.cancel()
         signalDebounceJob = scope.launch(Dispatchers.Main) {
             delay(4_000L) // Chờ 4 giây tránh nháy giả khi chuyển trạm phát sóng 4G
             val state = _healthState.value
             val lost = !state.hasNetworkConnection || state.isCellularOutOfService || state.cellularSignalLevel == 0
-            val now = System.currentTimeMillis()
-            if (lost && now >= lostSignalSnoozedUntilMs) {
+            if (lost && !lostSignalAcknowledgedForCurrentOutage) {
                 _healthState.update { it.copy(showGiantLostSignalPopup = true) }
             }
         }
+    }
+
+    companion object {
+        private const val KEY_LOST_SIGNAL_ACK = "lost_signal_acknowledged_current_outage"
     }
 
     private fun checkCurrentInternetAvailable(): Boolean {

@@ -96,7 +96,8 @@ data class TrailTrack(
     val maxAltitudeMeters: Double,
     val totalAscentMeters: Double,
     val totalDescentMeters: Double,
-    val hasElevationData: Boolean = false
+    val hasElevationData: Boolean = false,
+    val isStraightLineFallback: Boolean = false
 )
 
 /**
@@ -121,7 +122,8 @@ data class DynamicRouteSnapshot(
     val description: String = "",
     val folderName: String = "",
     val segments: List<List<GeoPoint3D>>,
-    val waypoints: List<TrailWaypoint> = emptyList()
+    val waypoints: List<TrailWaypoint> = emptyList(),
+    val isStraightLineFallback: Boolean = false
 )
 
 @Serializable
@@ -217,6 +219,29 @@ data class ContactBuddy(
 )
 
 /**
+ * Hướng rẽ / chỉ dẫn tiếp theo khi bật chế độ Dẫn đường (Trip kiểu Google Maps).
+ */
+enum class ManeuverDirection(val labelVn: String) {
+    STRAIGHT("Đi thẳng"),
+    SLIGHT_LEFT("Chếch trái"),
+    TURN_LEFT("Rẽ trái"),
+    SHARP_LEFT("Cua gắt trái"),
+    SLIGHT_RIGHT("Chếch phải"),
+    TURN_RIGHT("Rẽ phải"),
+    SHARP_RIGHT("Cua gắt phải"),
+    ARRIVE("Sắp tới đích"),
+    OFF_ROUTE("Quay lại lộ trình")
+}
+
+data class TripNavigationHint(
+    val direction: ManeuverDirection = ManeuverDirection.STRAIGHT,
+    val distanceToManeuverMeters: Double = 0.0,
+    val primaryInstructionVn: String = "Đi theo lộ trình",
+    val secondaryDetailVn: String = "",
+    val routeForwardBearingDegrees: Float? = null
+)
+
+/**
  * Tiến độ di chuyển thực tế của người dùng trên cung đường (Yêu cầu 3).
  */
 data class RideProgressStats(
@@ -227,9 +252,11 @@ data class RideProgressStats(
     val remainingDistanceMeters: Double = 0.0,
     val estimatedMinutesRemaining: Int = 0,
     val offRouteDistanceMeters: Double = 0.0,
+    val offRouteBearingDegrees: Float? = null,
     val isOffRoute: Boolean = false,
     val nearestUpcomingObstacle: ObstacleAlert? = null,
-    val distanceToUpcomingObstacleMeters: Double? = null
+    val distanceToUpcomingObstacleMeters: Double? = null,
+    val tripNavigationHint: TripNavigationHint? = null
 )
 
 /**
@@ -335,6 +362,7 @@ data class RoutePlannerState(
     val activeTarget: RoutePickTarget = RoutePickTarget.DESTINATION,
     val activeIntermediateIndex: Int? = null,
     val isPickingOnMap: Boolean = false,
+    val canDrawOfflineStraightLine: Boolean = false,
     val errorMessage: String? = null
 ) {
     val allOrderedStops: List<RouteStop>
@@ -397,10 +425,22 @@ data class HudWidgetLayout(
     val scale: Float = 1.0f
 )
 
+/**
+ * Trạng thái tải & lưu trữ bản đồ Offline (SUG-002 / BUG-005).
+ */
+data class OfflineCacheStatus(
+    val isDownloading: Boolean = false,
+    val progressCurrent: Int = 0,
+    val progressTotal: Int = 0,
+    val cacheSizeMb: Double = 0.0,
+    val statusMessage: String = ""
+)
+
 @Serializable
 data class MapHudConfig(
     val widgets: Map<String, HudWidgetLayout> = defaultWidgets(),
     val isEditLayoutMode: Boolean = false,
+    val showTopHeaderBar: Boolean = true,
     val speedLimitKmh: Int = 60,
     val speedAlertSoundEnabled: Boolean = true
 ) {
@@ -408,45 +448,50 @@ data class MapHudConfig(
         widgets[id.name] ?: defaultWidgets().getValue(id.name)
 
     companion object {
-        const val MIN_SCALE = 0.75f
+        const val MIN_SCALE = 0.70f
         const val MAX_SCALE = 1.80f
 
+        /**
+         * Bố cục mặc định gọn thoáng tối đa (BUG-001):
+         * - Ẩn các nút phụ vào Burger Menu (vẫn cho phép bật lại trong Cửa sổ HUD).
+         * - Đặt Ô Tốc độ xuống góc dưới bên trái.
+         */
         fun defaultWidgets(): Map<String, HudWidgetLayout> = mapOf(
             HudWidgetId.ROUTE_SELECTOR.name to HudWidgetLayout(
-                visible = true,
+                visible = false,
                 offsetXFraction = 0.02f,
                 offsetYFraction = 0.01f,
-                scale = 0.95f
+                scale = 0.90f
             ),
             HudWidgetId.ROUTE_PLANNER.name to HudWidgetLayout(
-                visible = true,
+                visible = false,
                 offsetXFraction = 0.44f,
                 offsetYFraction = 0.01f,
-                scale = 0.95f
+                scale = 0.90f
             ),
             HudWidgetId.TILE_STYLE.name to HudWidgetLayout(
-                visible = true,
+                visible = false,
                 offsetXFraction = 0.02f,
                 offsetYFraction = 0.085f,
-                scale = 0.95f
+                scale = 0.90f
             ),
             HudWidgetId.ROAD_ALERTS.name to HudWidgetLayout(
-                visible = true,
+                visible = false,
                 offsetXFraction = 0.44f,
                 offsetYFraction = 0.085f,
-                scale = 0.95f
+                scale = 0.90f
             ),
             HudWidgetId.SPEEDOMETER.name to HudWidgetLayout(
                 visible = true,
                 offsetXFraction = 0.02f,
-                offsetYFraction = 0.17f,
-                scale = 1.0f
+                offsetYFraction = 0.78f,
+                scale = 0.92f
             ),
             HudWidgetId.SYSTEM_STATUS.name to HudWidgetLayout(
-                visible = true,
-                offsetXFraction = 0.36f,
-                offsetYFraction = 0.17f,
-                scale = 0.90f
+                visible = false,
+                offsetXFraction = 0.02f,
+                offsetYFraction = 0.16f,
+                scale = 0.88f
             )
         )
     }

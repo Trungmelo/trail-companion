@@ -50,6 +50,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -64,6 +65,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,10 +75,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.trailcompanion.vn.core.model.DynamicTrailMap
+import com.trailcompanion.vn.core.model.GeoPoint3D
+import com.trailcompanion.vn.core.model.OfflineCacheStatus
 import com.trailcompanion.vn.core.model.PlaceSearchResult
 import com.trailcompanion.vn.core.model.RoutePickTarget
 import com.trailcompanion.vn.core.model.RoutePlannerState
+import com.trailcompanion.vn.core.model.TrailTrack
 import com.trailcompanion.vn.core.util.GeoMath
+import com.trailcompanion.vn.map.osmdroid.OfflineTileDownloader
 import kotlin.math.roundToInt
 
 /**
@@ -538,8 +545,16 @@ fun RoutePlannerDialog(
     onSwapStartAndDestination: () -> Unit,
     onPickOnMapForTarget: (RoutePickTarget, Int?) -> Unit,
     onClearAllStops: () -> Unit,
-    onBuildRoute: () -> Unit
+    onBuildRoute: () -> Unit,
+    onBuildOfflineStraightLineRoute: () -> Unit = {}
 ) {
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val hideKeyboardAndSearch = {
+        keyboardController?.hide()
+        focusManager.clearFocus()
+        onRunSearch()
+    }
     Dialog(
         onDismissRequest = { if (!state.isBuildingRoute) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -792,11 +807,11 @@ fun RoutePlannerDialog(
                         placeholder = { Text("VD: Đèo Prenn, Hồ Xuân Hương, 11.94, 108.45") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { onRunSearch() }),
+                        keyboardActions = KeyboardActions(onSearch = { hideKeyboardAndSearch() }),
                         modifier = Modifier.weight(1f)
                     )
                     Button(
-                        onClick = onRunSearch,
+                        onClick = hideKeyboardAndSearch,
                         enabled = !state.isSearching,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
                         modifier = Modifier.height(54.dp)
@@ -822,19 +837,23 @@ fun RoutePlannerDialog(
                     )
                 }
 
-                // Danh sách kết quả tìm kiếm
+                // Danh sách kết quả tìm kiếm (BUG-012: ẩn bàn phím ngay khi chọn kết quả)
                 if (state.searchResults.isNotEmpty()) {
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 170.dp),
+                            .heightIn(max = 190.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(state.searchResults, key = { it.id }) { place ->
                             Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onSelectSearchResult(place) },
+                                    .clickable {
+                                        keyboardController?.hide()
+                                        focusManager.clearFocus()
+                                        onSelectSearchResult(place)
+                                    },
                                 shape = RoundedCornerShape(10.dp),
                                 colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
                             ) {
@@ -877,8 +896,35 @@ fun RoutePlannerDialog(
                 // Nút xác nhận vẽ lộ trình
                 val canBuild = state.start != null && state.destination != null && !state.isBuildingRoute
                 val stopCount = state.allOrderedStops.size
+
+                // BUG-003: Khi mất mạng không tính được đường bộ, hiện nút riêng để người dùng chủ động chọn vẽ Đường chim bay (nét đứt)
+                if (state.canDrawOfflineStraightLine && canBuild) {
+                    OutlinedButton(
+                        onClick = {
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                            onBuildOfflineStraightLineRoute()
+                        },
+                        border = BorderStroke(1.5.dp, Color(0xFFEC4899)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                    ) {
+                        Text(
+                            text = "✈ Vẽ Đường chim bay (Offline — nét đứt)",
+                            color = Color(0xFFF472B6),
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+
                 Button(
-                    onClick = onBuildRoute,
+                    onClick = {
+                        keyboardController?.hide()
+                        focusManager.clearFocus()
+                        onBuildRoute()
+                    },
                     enabled = canBuild,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -966,6 +1012,249 @@ private fun StopSlotCard(
                 )
             }
             trailingActions()
+        }
+    }
+}
+
+/**
+ * Hộp thoại tải & quản lý bản đồ Offline (SUG-002 & BUG-005):
+ * - Cho phép tải trước bản đồ dọc cung đường đang mở, quanh vị trí hiện tại, hoặc 5 khu vực phổ biến ở Việt Nam.
+ * - Hỗ trợ tải riêng lớp hiện tại hoặc cả 2 lớp (Đường phố + Địa hình Topo), hiện dung lượng ước tính & tiến độ.
+ */
+@Composable
+fun OfflineMapDownloadDialog(
+    activeTrack: TrailTrack?,
+    myLocation: GeoPoint3D?,
+    hasNetworkConnection: Boolean,
+    status: OfflineCacheStatus,
+    onDismiss: () -> Unit,
+    onDownloadArea: (OfflineTileDownloader.OfflineAreaBounds, Boolean) -> Unit,
+    onCancelDownload: () -> Unit,
+    onClearCache: () -> Unit
+) {
+    var includeBothStyles by remember { mutableStateOf(true) }
+    val stylesMultiplier = if (includeBothStyles) 2 else 1
+
+    val quickAreas = remember(activeTrack?.id, myLocation?.latitude, myLocation?.longitude) {
+        buildList {
+            activeTrack?.let { track ->
+                OfflineTileDownloader.boundsForTrack(track)?.let { add(it) }
+            }
+            myLocation?.let { loc ->
+                add(OfflineTileDownloader.boundsAroundPoint(loc))
+            }
+            addAll(OfflineTileDownloader.presetRegionsVn)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = { if (!status.isDownloading) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .heightIn(max = 680.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = Color(0xFF0F172A),
+            tonalElevation = 6.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CloudDownload,
+                        contentDescription = null,
+                        tint = Color(0xFF38BDF8)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Bản đồ Offline",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 16.sp,
+                            color = Color.White
+                        )
+                        Text(
+                            text = "Bộ đệm hiện lưu: ${String.format("%.1f", status.cacheSizeMb)} MB / 250 MB",
+                            fontSize = 11.sp,
+                            color = Color(0xFF94A3B8)
+                        )
+                    }
+                    IconButton(onClick = onDismiss, enabled = !status.isDownloading) {
+                        Icon(Icons.Default.Close, contentDescription = "Đóng", tint = Color.White)
+                    }
+                }
+
+                if (!hasNetworkConnection) {
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF7C2D12))
+                    ) {
+                        Text(
+                            text = "⚠ Thiết bị đang Offline: chỉ những vùng bạn đã xem qua hoặc đã tải sẵn mới hiển thị chi tiết. Vùng chưa tải sẽ hiện ô lưới trống cho tới khi có mạng.",
+                            color = Color(0xFFFDE047),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF1E293B), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Tải cả 2 lớp (Đường phố + Địa hình Topo)",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Mức zoom 11–15, xem mượt cả 2 lớp khi mất sóng",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 10.sp
+                        )
+                    }
+                    Switch(
+                        checked = includeBothStyles,
+                        enabled = !status.isDownloading,
+                        onCheckedChange = { includeBothStyles = it }
+                    )
+                }
+
+                if (status.isDownloading) {
+                    val progressFrac = if (status.progressTotal > 0) {
+                        (status.progressCurrent.toFloat() / status.progressTotal.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A5F))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = status.statusMessage.ifBlank { "Đang tải ô bản đồ..." },
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            LinearProgressIndicator(
+                                progress = { progressFrac },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${status.progressCurrent} / ${status.progressTotal} ô bản đồ (${(progressFrac * 100).roundToInt()}%)",
+                                    color = Color(0xFFBAE6FD),
+                                    fontSize = 11.sp
+                                )
+                                TextButton(onClick = onCancelDownload) {
+                                    Text("Dừng tải", color = Color(0xFFFCA5A5), fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                } else if (status.statusMessage.isNotBlank()) {
+                    Text(
+                        text = status.statusMessage,
+                        color = Color(0xFF4ADE80),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 310.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(quickAreas) { area ->
+                        val tiles = OfflineTileDownloader.estimateTileCount(area, stylesMultiplier)
+                        val estMb = OfflineTileDownloader.estimateDownloadMb(tiles)
+                        Card(
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = area.labelVn,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Zoom ${area.minZoom}–${area.maxZoom} • ~${String.format("%.1f", estMb)} MB ($tiles ô)",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Button(
+                                    onClick = { onDownloadArea(area, includeBothStyles) },
+                                    enabled = !status.isDownloading && hasNetworkConnection,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
+                                ) {
+                                    Text("Tải", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = Color(0xFF334155))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = onClearCache,
+                        enabled = !status.isDownloading && status.cacheSizeMb > 0.05,
+                        border = BorderStroke(1.dp, Color(0xFFEF4444))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = null,
+                            tint = Color(0xFFF87171),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Xóa bộ đệm", color = Color(0xFFF87171), fontSize = 12.sp)
+                    }
+                    TextButton(onClick = onDismiss, enabled = !status.isDownloading) {
+                        Text("Đóng", color = Color.White)
+                    }
+                }
+            }
         }
     }
 }

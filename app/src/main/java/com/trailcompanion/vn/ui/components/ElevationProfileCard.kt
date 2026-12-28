@@ -52,6 +52,9 @@ import com.trailcompanion.vn.core.model.ElevationBand
 import com.trailcompanion.vn.core.model.RideProgressStats
 import com.trailcompanion.vn.core.model.TrailTrack
 import com.trailcompanion.vn.core.util.GeoMath
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -64,25 +67,35 @@ import kotlin.math.roundToInt
 fun ElevationProfileCard(
     track: TrailTrack?,
     progress: RideProgressStats,
+    isExpanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    isTripNavigationActive: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    var isExpanded by rememberSaveable { mutableStateOf(true) }
     var dragAccumulator by remember { mutableFloatStateOf(0f) }
+    val etaClockText = remember(progress.estimatedMinutesRemaining, track?.id) {
+        if (track == null) {
+            "--"
+        } else {
+            val arrivalMs = System.currentTimeMillis() + progress.estimatedMinutesRemaining * 60_000L
+            SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(arrivalMs))
+        }
+    }
 
     Card(
         modifier = modifier
             .fillMaxWidth()
             .animateContentSize()
-            .pointerInput(Unit) {
+            .pointerInput(isExpanded) {
                 detectVerticalDragGestures(
                     onDragStart = { dragAccumulator = 0f },
                     onVerticalDrag = { _, dragAmount ->
                         dragAccumulator += dragAmount
                         if (dragAccumulator > 28f && isExpanded) {
-                            isExpanded = false
+                            onExpandedChange(false)
                             dragAccumulator = 0f
                         } else if (dragAccumulator < -28f && !isExpanded) {
-                            isExpanded = true
+                            onExpandedChange(true)
                             dragAccumulator = 0f
                         }
                     },
@@ -98,15 +111,25 @@ fun ElevationProfileCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { isExpanded = !isExpanded }
+                    .clickable { onExpandedChange(!isExpanded) }
                     .padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (!isExpanded) {
-                    val remainText = if (track != null) GeoMath.formatDistance(progress.remainingDistanceMeters) else "--"
-                    val etaText = if (track != null) "${progress.estimatedMinutesRemaining}p" else "--"
+                    val summaryLine = if (track != null && progress.isOffRoute) {
+                        val dirStr = progress.offRouteBearingDegrees?.let { " (${GeoMath.compassCardinalVn(it)})" }.orEmpty()
+                        "${progress.currentSpeedKmh.roundToInt()} km/h • Về tuyến ${GeoMath.formatDistance(progress.offRouteDistanceMeters)}$dirStr"
+                    } else {
+                        val remainText = if (track != null) GeoMath.formatDistance(progress.remainingDistanceMeters) else "--"
+                        val etaText = if (track != null) {
+                            if (isTripNavigationActive) "${progress.estimatedMinutesRemaining}p • Đến $etaClockText" else "${progress.estimatedMinutesRemaining}p"
+                        } else {
+                            "--"
+                        }
+                        "${progress.currentSpeedKmh.roundToInt()} km/h • ${progress.currentAltitudeMeters.roundToInt()}m • Còn $remainText ($etaText)"
+                    }
                     Text(
-                        text = "${progress.currentSpeedKmh.roundToInt()} km/h • ${progress.currentAltitudeMeters.roundToInt()}m • Còn $remainText ($etaText)",
+                        text = summaryLine,
                         color = Color(0xFFE2E8F0),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
@@ -133,10 +156,27 @@ fun ElevationProfileCard(
                 )
             }
 
-            // Băng cảnh báo phía trước (hiển thị cả khi thu gọn nếu có cảnh báo gần)
+            // Băng cảnh báo Đường chim bay (BUG-003) / Chướng ngại vật / Lệch tuyến (BUG-007 & BUG-015)
             val upcoming = progress.nearestUpcomingObstacle
             val upcomingDist = progress.distanceToUpcomingObstacleMeters
-            if (upcoming != null && upcomingDist != null) {
+            if (track?.isStraightLineFallback == true) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF831843), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "✈ ĐƯỜNG CHIM BAY (Offline) — Chỉ tham khảo hướng, không phải đường bộ!",
+                        color = Color(0xFFFBCFE8),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else if (upcoming != null && upcomingDist != null) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     modifier = Modifier
@@ -156,6 +196,9 @@ fun ElevationProfileCard(
                 }
             } else if (progress.isOffRoute) {
                 Spacer(modifier = Modifier.height(4.dp))
+                val dirLabel = progress.offRouteBearingDegrees?.let {
+                    " • hướng ${GeoMath.compassCardinalVn(it)}"
+                }.orEmpty()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -163,10 +206,12 @@ fun ElevationProfileCard(
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
                     Text(
-                        text = "⚠ Bạn đang lệch khỏi lộ trình ${progress.offRouteDistanceMeters.roundToInt()} m!",
+                        text = "⚠ Lệch tuyến ${GeoMath.formatDistance(progress.offRouteDistanceMeters)}$dirLabel",
                         color = Color.White,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -193,14 +238,18 @@ fun ElevationProfileCard(
                             valueColor = Color(0xFFFACC15)
                         )
                         StatItem(
-                            label = "Còn lại",
-                            value = if (track != null) GeoMath.formatDistance(progress.remainingDistanceMeters) else "--",
-                            valueColor = Color(0xFF4ADE80)
+                            label = if (track != null && progress.isOffRoute) "Về tuyến" else "Còn lại",
+                            value = when {
+                                track == null -> "--"
+                                progress.isOffRoute -> GeoMath.formatDistance(progress.offRouteDistanceMeters)
+                                else -> GeoMath.formatDistance(progress.remainingDistanceMeters)
+                            },
+                            valueColor = if (progress.isOffRoute) Color(0xFFFCA5A5) else Color(0xFF4ADE80)
                         )
                         StatItem(
-                            label = "Dự kiến",
+                            label = if (isTripNavigationActive) "Đến lúc $etaClockText" else "Dự kiến",
                             value = if (track != null) "${progress.estimatedMinutesRemaining} phút" else "--",
-                            valueColor = Color(0xFFF8FAFC)
+                            valueColor = if (isTripNavigationActive) Color(0xFF4ADE80) else Color(0xFFF8FAFC)
                         )
                     }
 

@@ -18,6 +18,7 @@ import com.trailcompanion.vn.core.model.ObstacleAlert
 import com.trailcompanion.vn.core.model.ObstacleSource
 import com.trailcompanion.vn.core.model.ObstacleType
 import com.trailcompanion.vn.core.model.ObstacleVisibilityMode
+import com.trailcompanion.vn.core.model.OfflineCacheStatus
 import com.trailcompanion.vn.core.model.PlaceSearchResult
 import com.trailcompanion.vn.core.model.RideProgressStats
 import com.trailcompanion.vn.core.model.RoutePickTarget
@@ -33,11 +34,13 @@ import com.trailcompanion.vn.location.RideTrackingForegroundService
 import com.trailcompanion.vn.map.contract.MapEngineKind
 import com.trailcompanion.vn.map.contract.OsmTileStyle
 import com.trailcompanion.vn.map.contract.RideMapRenderState
+import com.trailcompanion.vn.map.osmdroid.OfflineTileDownloader
 import com.trailcompanion.vn.obd.ObdModuleContract
 import com.trailcompanion.vn.obd.ObdVehicleTelemetry
 import com.trailcompanion.vn.obd.PlaceholderObdModule
 import com.trailcompanion.vn.parser.GoogleDriveTrailImporter
 import com.trailcompanion.vn.parser.TrailFileParser
+import com.trailcompanion.vn.routing.OfflineRoutingUnavailableException
 import com.trailcompanion.vn.routing.PlaceSearchAndRoutingService
 import com.trailcompanion.vn.safety.EmergencyCallHelper
 import com.trailcompanion.vn.safety.GyroCrashDetector
@@ -47,6 +50,7 @@ import com.trailcompanion.vn.sync.ContactsInviteHelper
 import com.trailcompanion.vn.sync.GroupRoomState
 import com.trailcompanion.vn.sync.MqttGroupSyncManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -106,13 +110,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _engineKind = MutableStateFlow(MapEngineKind.OSMDROID_2D)
     val engineKind: StateFlow<MapEngineKind> = _engineKind.asStateFlow()
 
-    private val _tileStyle = MutableStateFlow(OsmTileStyle.STANDARD_STREET)
+    private val _tileStyle = MutableStateFlow(loadSavedTileStyle())
     val tileStyle: StateFlow<OsmTileStyle> = _tileStyle.asStateFlow()
+
+    private val _isBottomPanelExpanded = MutableStateFlow(
+        prefs.getBoolean(KEY_BOTTOM_PANEL_EXPANDED, false)
+    )
+    val isBottomPanelExpanded: StateFlow<Boolean> = _isBottomPanelExpanded.asStateFlow()
+
+    private val _isLandscapeMode = MutableStateFlow(false)
+    val isLandscapeMode: StateFlow<Boolean> = _isLandscapeMode.asStateFlow()
+
+    private val _offlineCacheStatus = MutableStateFlow(OfflineCacheStatus())
+    val offlineCacheStatus: StateFlow<OfflineCacheStatus> = _offlineCacheStatus.asStateFlow()
+    private var offlineDownloadJob: Job? = null
 
     private val _obstacleVisibilityMode = MutableStateFlow(loadSavedObstacleMode())
     private val _dynamicAlertRadiusMeters = MutableStateFlow(loadSavedDynamicRadiusMeters())
 
     private val _followMyLocation = MutableStateFlow(false)
+    private val _isTripNavigationActive = MutableStateFlow(false)
+    private val _tripStartToken = MutableStateFlow(0)
     private val _recenterToken = MutableStateFlow(0)
     private val _zoomInToken = MutableStateFlow(0)
     private val _zoomOutToken = MutableStateFlow(0)
@@ -172,6 +190,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private data class CameraControlState(
         val followMyLocation: Boolean,
+        val isTripNavigationActive: Boolean,
+        val headingDegrees: Float,
+        val tripStartToken: Int,
         val recenterToken: Int,
         val zoomInToken: Int,
         val zoomOutToken: Int,
@@ -179,14 +200,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val focusPointToken: Int
     )
 
+    private val effectiveHeadingDegrees: StateFlow<Float> = combine(
+        locationTracker.headingDegrees,
+        locationTracker.hasLiveHeading,
+        _rideProgress
+    ) { liveHeading, hasLive, progress ->
+        if (hasLive) {
+            liveHeading
+        } else {
+            progress.tripNavigationHint?.routeForwardBearingDegrees ?: 0f
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, 0f)
+
+    private val tripNavControlState = combine(
+        _isTripNavigationActive,
+        effectiveHeadingDegrees,
+        _tripStartToken
+    ) { active, heading, startTok ->
+        Triple(active, heading, startTok)
+    }
+
     private val cameraControlState = combine(
         _followMyLocation,
+        tripNavControlState,
         _recenterToken,
-        _zoomInToken,
-        _zoomOutToken,
+        combine(_zoomInToken, _zoomOutToken) { zin, zout -> zin to zout },
         _focusPointState
-    ) { follow, recenter, zoomIn, zoomOut, (focusPt, focusTok) ->
-        CameraControlState(follow, recenter, zoomIn, zoomOut, focusPt, focusTok)
+    ) { follow, (tripActive, heading, tripStartTok), recenter, (zoomIn, zoomOut), (focusPt, focusTok) ->
+        CameraControlState(
+            followMyLocation = follow,
+            isTripNavigationActive = tripActive,
+            headingDegrees = heading,
+            tripStartToken = tripStartTok,
+            recenterToken = recenter,
+            zoomInToken = zoomIn,
+            zoomOutToken = zoomOut,
+            focusPoint = focusPt,
+            focusPointToken = focusTok
+        )
     }
 
     private val dynamicMapUiState = combine(
@@ -229,6 +280,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isPickingMapPoint = planner.isPickingOnMap,
             photoRecords = photos,
             followMyLocation = cam.followMyLocation,
+            isTripNavigationActive = cam.isTripNavigationActive,
+            headingDegrees = cam.headingDegrees,
+            tripStartRequestToken = cam.tripStartToken,
             recenterRequestToken = cam.recenterToken,
             zoomInRequestToken = cam.zoomInToken,
             zoomOutRequestToken = cam.zoomOutToken,
@@ -243,6 +297,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         loadInitialData()
         observeGpsUpdates()
         observeRideProgressUpdates()
+    }
+
+    private fun loadSavedTileStyle(): OsmTileStyle {
+        val raw = prefs.getString(KEY_TILE_STYLE, OsmTileStyle.STANDARD_STREET.name)
+        return OsmTileStyle.entries.firstOrNull { it.name == raw }
+            ?: OsmTileStyle.STANDARD_STREET
     }
 
     private fun loadSavedObstacleMode(): ObstacleVisibilityMode {
@@ -260,27 +320,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _photoRecords.value = localDb.loadPhotoRecords()
             _savedBuddies.value = localDb.loadBuddies()
-            _savedDynamicMaps.value = localDb.loadSavedDynamicMaps()
+            val savedMaps = localDb.loadSavedDynamicMaps()
+            _savedDynamicMaps.value = savedMaps
+            refreshOfflineCacheSizeInternal()
 
-            // Nạp sẵn cung mẫu Đèo Prenn - Đà Lạt để mở app lần đầu có ngay bản đồ chia cao độ & cảnh báo cua gắt
+            // BUG-004: Luôn ưu tiên khôi phục đúng tuyến & bản đồ người dùng đã mở gần nhất!
+            // Chỉ nạp cung mẫu Đèo Prenn khi người dùng chưa có bất kỳ bản đồ nào trong thư viện.
             if (_activeTrack.value == null) {
-                TrailFileParser.loadSampleDalatDynamicMap(appContext)
-                    .onSuccess { sampleMap ->
-                        applyDynamicTrailMap(
-                            map = sampleMap,
-                            saveOffline = false,
-                            autoPromptIfMultiRoute = false
-                        )
-                    }
+                val lastMapId = prefs.getString(KEY_LAST_ACTIVE_MAP_ID, null)
+                val lastRouteIdx = prefs.getInt(KEY_LAST_SELECTED_ROUTE_INDEX, 0)
+                val restoredMap = lastMapId?.let { id -> savedMaps.firstOrNull { it.id == id } }
+                    ?: savedMaps.firstOrNull()
+
+                if (restoredMap != null && restoredMap.routes.isNotEmpty()) {
+                    applyDynamicTrailMap(
+                        map = restoredMap,
+                        saveOffline = false,
+                        autoPromptIfMultiRoute = false,
+                        initialRouteIndex = lastRouteIdx.coerceIn(0, restoredMap.routes.lastIndex),
+                        persistAsLastActive = false
+                    )
+                } else {
+                    TrailFileParser.loadSampleDalatDynamicMap(appContext)
+                        .onSuccess { sampleMap ->
+                            applyDynamicTrailMap(
+                                map = sampleMap,
+                                saveOffline = false,
+                                autoPromptIfMultiRoute = false,
+                                persistAsLastActive = false
+                            )
+                        }
+                }
             }
         }
     }
 
     private fun loadSavedHudConfig(): MapHudConfig {
-        val raw = prefs.getString(KEY_HUD_CONFIG_JSON, null) ?: return MapHudConfig()
+        val schemaVersion = prefs.getInt(KEY_HUD_SCHEMA_VERSION, 1)
+        val raw = prefs.getString(KEY_HUD_CONFIG_JSON, null)
+        // Khi nâng cấp từ layout cũ (v1 quá dày nút) sang v2 gọn thoáng (BUG-001), áp dụng bố cục mặc định gọn gàng mới
+        if (raw == null || schemaVersion < CURRENT_HUD_SCHEMA_VERSION) {
+            val fresh = MapHudConfig()
+            prefs.edit().putInt(KEY_HUD_SCHEMA_VERSION, CURRENT_HUD_SCHEMA_VERSION).apply()
+            persistHudConfig(fresh)
+            return fresh
+        }
         return runCatching {
             val decoded = hudJson.decodeFromString<MapHudConfig>(raw)
-            // Đảm bảo mọi HudWidgetId mới đều có giá trị mặc định nếu nâng cấp phiên bản
             val mergedWidgets = MapHudConfig.defaultWidgets().toMutableMap()
             mergedWidgets.putAll(decoded.widgets)
             decoded.copy(
@@ -334,6 +420,110 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _hudConfig.update { it.copy(isEditLayoutMode = enabled) }
     }
 
+    fun setShowTopHeaderBar(show: Boolean) {
+        _hudConfig.update { current ->
+            current.copy(showTopHeaderBar = show).also(::persistHudConfig)
+        }
+    }
+
+    fun setBottomPanelExpanded(expanded: Boolean) {
+        _isBottomPanelExpanded.value = expanded
+        prefs.edit().putBoolean(KEY_BOTTOM_PANEL_EXPANDED, expanded).apply()
+    }
+
+    fun toggleLandscapeMode() {
+        _isLandscapeMode.update { !it }
+    }
+
+    fun refreshOfflineCacheSize() {
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshOfflineCacheSizeInternal()
+        }
+    }
+
+    private fun refreshOfflineCacheSizeInternal() {
+        val sizeMb = OfflineTileDownloader.getCurrentCacheSizeMb(appContext)
+        _offlineCacheStatus.update { it.copy(cacheSizeMb = sizeMb) }
+    }
+
+    fun downloadOfflineMapArea(
+        bounds: OfflineTileDownloader.OfflineAreaBounds,
+        includeBothStyles: Boolean
+    ) {
+        if (_offlineCacheStatus.value.isDownloading) return
+        val styles = if (includeBothStyles) {
+            listOf(OsmTileStyle.STANDARD_STREET, OsmTileStyle.OPEN_TOPO_CONTOUR)
+        } else {
+            listOf(_tileStyle.value)
+        }
+        offlineDownloadJob?.cancel()
+        offlineDownloadJob = viewModelScope.launch {
+            _offlineCacheStatus.update {
+                it.copy(
+                    isDownloading = true,
+                    progressCurrent = 0,
+                    progressTotal = OfflineTileDownloader.estimateTileCount(bounds, styles.size),
+                    statusMessage = "Đang tải bản đồ offline: ${bounds.labelVn}..."
+                )
+            }
+            OfflineTileDownloader.downloadArea(
+                context = appContext,
+                bounds = bounds,
+                styles = styles,
+                onProgress = { done, total ->
+                    _offlineCacheStatus.update {
+                        it.copy(progressCurrent = done, progressTotal = total)
+                    }
+                }
+            ).onSuccess { count ->
+                val newSize = OfflineTileDownloader.getCurrentCacheSizeMb(appContext)
+                _offlineCacheStatus.value = OfflineCacheStatus(
+                    isDownloading = false,
+                    progressCurrent = count,
+                    progressTotal = count,
+                    cacheSizeMb = newSize,
+                    statusMessage = "Đã tải xong $count ô bản đồ (${String.format("%.1f", newSize)} MB)!"
+                )
+                showMessage("Đã tải xong bản đồ Offline cho '${bounds.labelVn}'!")
+            }.onFailure { err ->
+                val newSize = OfflineTileDownloader.getCurrentCacheSizeMb(appContext)
+                _offlineCacheStatus.value = OfflineCacheStatus(
+                    isDownloading = false,
+                    cacheSizeMb = newSize,
+                    statusMessage = err.localizedMessage ?: "Không tải được bản đồ offline (kiểm tra mạng)."
+                )
+                showMessage("Tải bản đồ Offline thất bại: kiểm tra kết nối mạng.")
+            }
+        }
+    }
+
+    fun cancelOfflineMapDownload() {
+        offlineDownloadJob?.cancel()
+        offlineDownloadJob = null
+        viewModelScope.launch(Dispatchers.IO) {
+            val sizeMb = OfflineTileDownloader.getCurrentCacheSizeMb(appContext)
+            _offlineCacheStatus.value = OfflineCacheStatus(
+                isDownloading = false,
+                cacheSizeMb = sizeMb,
+                statusMessage = "Đã dừng tải bản đồ offline."
+            )
+        }
+    }
+
+    fun clearOfflineMapCache() {
+        offlineDownloadJob?.cancel()
+        offlineDownloadJob = null
+        viewModelScope.launch(Dispatchers.IO) {
+            OfflineTileDownloader.clearOfflineTileCache(appContext)
+            _offlineCacheStatus.value = OfflineCacheStatus(
+                isDownloading = false,
+                cacheSizeMb = 0.0,
+                statusMessage = "Đã xóa toàn bộ bộ đệm bản đồ offline."
+            )
+            showMessage("Đã xóa bộ nhớ đệm bản đồ offline")
+        }
+    }
+
     fun setSpeedLimitKmh(limitKmh: Int) {
         val clamped = limitKmh.coerceIn(30, 120)
         _hudConfig.update { current ->
@@ -359,12 +549,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val reset = MapHudConfig(
             widgets = MapHudConfig.defaultWidgets(),
             isEditLayoutMode = false,
+            showTopHeaderBar = true,
             speedLimitKmh = 60,
             speedAlertSoundEnabled = true
         )
         _hudConfig.value = reset
         persistHudConfig(reset)
-        showMessage("Đã đặt lại bố cục HUD & tốc độ về mặc định!")
+        showMessage("Đã đặt lại bố cục HUD gọn gàng mặc định!")
     }
 
     private fun observeGpsUpdates() {
@@ -434,28 +625,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun applyDynamicTrailMap(
         map: DynamicTrailMap,
         saveOffline: Boolean,
-        autoPromptIfMultiRoute: Boolean
+        autoPromptIfMultiRoute: Boolean,
+        initialRouteIndex: Int = 0,
+        persistAsLastActive: Boolean = true
     ) {
-        val firstRoute = map.routes.firstOrNull() ?: return
+        val safeIndex = initialRouteIndex.coerceIn(0, (map.routes.size - 1).coerceAtLeast(0))
+        val activeRoute = map.routes.getOrNull(safeIndex) ?: return
         _activeDynamicMap.value = map
-        _selectedRouteIndex.value = 0
-        _showAllMapRoutesOverview.value = map.routes.size > 1
-        _activeTrack.value = firstRoute
+        _selectedRouteIndex.value = safeIndex
+        _showAllMapRoutesOverview.value = map.routes.size > 1 && autoPromptIfMultiRoute
+        _activeTrack.value = activeRoute
         _followMyLocation.value = false
 
         if (roomState.value.isDemoBuddiesEnabled) {
-            groupSyncManager.setDemoBuddiesEnabled(true, firstRoute)
+            groupSyncManager.setDemoBuddiesEnabled(true, activeRoute)
         }
         if (saveOffline) {
             localDb.saveDynamicMap(map)
             _savedDynamicMaps.value = localDb.loadSavedDynamicMaps()
         }
+        if (persistAsLastActive) {
+            persistLastActiveRoute(map.id, safeIndex)
+        }
         if (autoPromptIfMultiRoute && map.routes.size > 1) {
             _routeSelectorPromptToken.update { it + 1 }
         }
-        if (!firstRoute.hasElevationData) {
+        if (!activeRoute.hasElevationData && !activeRoute.isStraightLineFallback) {
             triggerAutoElevationEnrichmentForActiveRoute(silent = true)
         }
+    }
+
+    private fun persistLastActiveRoute(mapId: String, routeIndex: Int) {
+        prefs.edit()
+            .putString(KEY_LAST_ACTIVE_MAP_ID, mapId)
+            .putInt(KEY_LAST_SELECTED_ROUTE_INDEX, routeIndex)
+            .apply()
     }
 
     fun selectDynamicRoute(index: Int, exitOverview: Boolean = true) {
@@ -468,11 +672,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _activeTrack.value = chosen
         _followMyLocation.value = false
+        persistLastActiveRoute(map.id, index)
         if (roomState.value.isDemoBuddiesEnabled) {
             groupSyncManager.setDemoBuddiesEnabled(true, chosen)
         }
         showMessage("Đang chọn tuyến ${index + 1}/${map.routes.size}: ${chosen.name} (${GeoMath.formatDistance(chosen.totalDistanceMeters)})")
-        if (!chosen.hasElevationData) {
+        if (!chosen.hasElevationData && !chosen.isStraightLineFallback) {
             triggerAutoElevationEnrichmentForActiveRoute(silent = true)
         }
     }
@@ -697,10 +902,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure { err ->
+                    val friendlyMsg = err.message?.takeIf {
+                        !it.contains("Unable to resolve host", ignoreCase = true) &&
+                            !it.contains("Failed to connect", ignoreCase = true) &&
+                            !it.contains("timeout", ignoreCase = true)
+                    } ?: PlaceSearchAndRoutingService.OFFLINE_SEARCH_ERROR_VN
                     _routePlannerState.update {
                         it.copy(
                             isSearching = false,
-                            errorMessage = "Lỗi tìm kiếm: ${err.localizedMessage ?: "Kiểm tra kết nối mạng"}"
+                            errorMessage = friendlyMsg
                         )
                     }
                 }
@@ -863,10 +1073,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 RoutePickTarget.DESTINATION -> current.copy(
                     destination = stop,
+                    // BUG-012: Sau khi chọn Điểm cuối (Đích), nếu Điểm đầu (A) còn trống thì tự chuyển sang chọn Điểm đầu
+                    activeTarget = if (current.start == null) RoutePickTarget.START else RoutePickTarget.DESTINATION,
                     activeIntermediateIndex = null,
                     isPickingOnMap = if (closeMapPick) false else current.isPickingOnMap,
                     searchQuery = "",
                     searchResults = emptyList(),
+                    canDrawOfflineStraightLine = false,
                     errorMessage = null
                 )
                 RoutePickTarget.INTERMEDIATE -> {
@@ -895,7 +1108,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _routePlannerState.value = RoutePlannerState()
     }
 
-    fun buildAndApplyPlannedRoute(onSuccess: () -> Unit = {}) {
+    fun buildAndApplyPlannedRoute(
+        onSuccess: () -> Unit = {},
+        allowStraightLineFallback: Boolean = false
+    ) {
         val current = _routePlannerState.value
         if (current.isBuildingRoute) return
         val stops = current.allOrderedStops
@@ -906,9 +1122,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        _routePlannerState.update { it.copy(isBuildingRoute = true, errorMessage = null) }
+        _routePlannerState.update {
+            it.copy(
+                isBuildingRoute = true,
+                canDrawOfflineStraightLine = false,
+                errorMessage = null
+            )
+        }
         viewModelScope.launch {
-            PlaceSearchAndRoutingService.buildRouteTrack(stops)
+            PlaceSearchAndRoutingService.buildRouteTrack(
+                stops = stops,
+                allowStraightLineFallback = allowStraightLineFallback
+            )
                 .onSuccess { track ->
                     val dynamicMap = DynamicTrailMap(
                         id = track.id,
@@ -922,16 +1147,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         saveOffline = true,
                         autoPromptIfMultiRoute = false
                     )
-                    _routePlannerState.update { it.copy(isBuildingRoute = false, isPickingOnMap = false) }
-                    showMessage(
-                        "Đã lập lộ trình: ${track.name} (${GeoMath.formatDistance(track.totalDistanceMeters)})"
-                    )
-                    onSuccess()
-                }
-                .onFailure { err ->
                     _routePlannerState.update {
                         it.copy(
                             isBuildingRoute = false,
+                            isPickingOnMap = false,
+                            canDrawOfflineStraightLine = false
+                        )
+                    }
+                    if (track.isStraightLineFallback) {
+                        showMessage("⚠ Đã vẽ Đường chim bay (${GeoMath.formatDistance(track.totalDistanceMeters)}) — chỉ tham khảo hướng!")
+                    } else {
+                        showMessage("Đã lập lộ trình: ${track.name} (${GeoMath.formatDistance(track.totalDistanceMeters)})")
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val isOfflineErr = err is OfflineRoutingUnavailableException
+                    _routePlannerState.update {
+                        it.copy(
+                            isBuildingRoute = false,
+                            canDrawOfflineStraightLine = isOfflineErr,
                             errorMessage = err.localizedMessage ?: "Không thể lập tuyến đường."
                         )
                     }
@@ -970,11 +1205,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleOsmTileStyle() {
         _tileStyle.update { current ->
-            if (current == OsmTileStyle.STANDARD_STREET) {
+            val next = if (current == OsmTileStyle.STANDARD_STREET) {
                 OsmTileStyle.OPEN_TOPO_CONTOUR
             } else {
                 OsmTileStyle.STANDARD_STREET
             }
+            prefs.edit().putString(KEY_TILE_STYLE, next.name).apply()
+            next
         }
     }
 
@@ -989,6 +1226,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun recenterOnMyLocation() {
         _followMyLocation.value = true
         _recenterToken.update { it + 1 }
+    }
+
+    /**
+     * Bắt đầu chế độ dẫn đường Trip kiểu Google Maps:
+     * - Khóa bám theo vị trí hiện tại, bật GPS tần suất cao và xoay bản đồ theo hướng đi tới.
+     * - Tự động thoát chế độ xem tổng quan nhiều tuyến để tập trung dẫn đường rõ nét.
+     */
+    fun startTripNavigation() {
+        locationTracker.startTracking()
+        locationTracker.setHighFrequencyNavigationMode(true)
+        if (_showAllMapRoutesOverview.value) {
+            _showAllMapRoutesOverview.value = false
+        }
+        _isTripNavigationActive.value = true
+        _followMyLocation.value = true
+        _tripStartToken.update { it + 1 }
+        _recenterToken.update { it + 1 }
+        showMessage("Đã bắt đầu dẫn đường — bản đồ tự xoay theo hướng đi tới!")
+    }
+
+    /**
+     * Dừng chế độ dẫn đường Trip, trả bản đồ về hướng Bắc và đưa GPS về chế độ tiết kiệm pin.
+     */
+    fun stopTripNavigation() {
+        if (!_isTripNavigationActive.value) return
+        _isTripNavigationActive.value = false
+        locationTracker.setHighFrequencyNavigationMode(false)
+        showMessage("Đã kết thúc chế độ dẫn đường")
     }
 
     fun generateAndJoinNewRoom(displayName: String, roomPin: String) {
@@ -1139,6 +1404,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_OBSTACLE_MODE = "obstacle_visibility_mode"
         private const val KEY_DYNAMIC_RADIUS_METERS = "dynamic_alert_radius_meters"
         private const val KEY_HUD_CONFIG_JSON = "map_hud_config_json"
+        private const val KEY_HUD_SCHEMA_VERSION = "map_hud_schema_version"
+        private const val CURRENT_HUD_SCHEMA_VERSION = 2
+        private const val KEY_LAST_ACTIVE_MAP_ID = "last_active_dynamic_map_id"
+        private const val KEY_LAST_SELECTED_ROUTE_INDEX = "last_selected_route_index"
+        private const val KEY_TILE_STYLE = "selected_osm_tile_style"
+        private const val KEY_BOTTOM_PANEL_EXPANDED = "bottom_panel_expanded"
         const val DEFAULT_DYNAMIC_RADIUS_METERS = 1_000
         val ALLOWED_DYNAMIC_RADII_METERS = listOf(300, 500, 1_000, 2_000)
     }

@@ -297,7 +297,8 @@ fun MapHudFloatingCanvas(
             }
         }
 
-        // 6. Ô Tốc độ + Báo động tốc độ xe máy tại Việt Nam (luôn hỗ trợ kéo di chuyển & kéo góc phóng to/thu nhỏ!)
+        // 6. Ô Tốc độ + Báo động tốc độ xe máy tại Việt Nam
+        // BUG-017: Chỉ cho phép kéo di chuyển / chỉnh cỡ khi bật chế độ chỉnh bố cục để tránh chạm nhầm khi chạy xe!
         val speedLayout = hudConfig.layoutOf(HudWidgetId.SPEEDOMETER)
         if (speedLayout.visible) {
             DraggableResizableHudSlot(
@@ -306,7 +307,7 @@ fun MapHudFloatingCanvas(
                 maxWidthPx = maxWidthPx,
                 maxHeightPx = maxHeightPx,
                 isEditMode = hudConfig.isEditLayoutMode,
-                alwaysAllowDirectManipulation = true,
+                alwaysAllowDirectManipulation = false,
                 onMove = onMoveWidget,
                 onScale = onScaleWidget
             ) {
@@ -459,12 +460,16 @@ private fun DraggableResizableHudSlot(
     var localYFrac by remember(widgetId, layout.offsetYFraction) { mutableFloatStateOf(layout.offsetYFraction) }
     var localScale by remember(widgetId, layout.scale) { mutableFloatStateOf(layout.scale) }
 
-    val xPx = (localXFrac * maxWidthPx).roundToInt()
-    val yPx = (localYFrac * maxHeightPx).roundToInt()
-
+    // BUG-017: Đọc localXFrac/localYFrac/localScale BÊN TRONG lambda offset {} & graphicsLayer {}
+    // để việc kéo chỉ chạy ở pha layout/draw (60fps), tuyệt đối KHÔNG kích hoạt recompose bản đồ osmdroid!
     Box(
         modifier = Modifier
-            .offset { IntOffset(xPx, yPx) }
+            .offset {
+                IntOffset(
+                    x = (localXFrac * maxWidthPx).roundToInt(),
+                    y = (localYFrac * maxHeightPx).roundToInt()
+                )
+            }
             .graphicsLayer {
                 scaleX = localScale
                 scaleY = localScale
@@ -489,8 +494,8 @@ private fun DraggableResizableHudSlot(
                             onDragCancel = { onMove(widgetId, localXFrac, localYFrac) }
                         ) { change, dragAmount ->
                             change.consume()
-                            localXFrac = (localXFrac + (dragAmount.x * localScale) / maxWidthPx).coerceIn(0f, 0.82f)
-                            localYFrac = (localYFrac + (dragAmount.y * localScale) / maxHeightPx).coerceIn(0f, 0.78f)
+                            localXFrac = (localXFrac + (dragAmount.x * localScale) / maxWidthPx).coerceIn(0f, 0.84f)
+                            localYFrac = (localYFrac + (dragAmount.y * localScale) / maxHeightPx).coerceIn(0f, 0.84f)
                         }
                     }
                 } else {
@@ -549,6 +554,7 @@ fun HudWindowManagerDialog(
     hudConfig: MapHudConfig,
     onDismiss: () -> Unit,
     onToggleEditLayoutMode: (Boolean) -> Unit,
+    onToggleShowTopHeaderBar: (Boolean) -> Unit,
     onToggleWidgetVisible: (HudWidgetId, Boolean) -> Unit,
     onScaleWidget: (HudWidgetId, Float) -> Unit,
     onSetSpeedLimitKmh: (Int) -> Unit,
@@ -653,6 +659,37 @@ fun HudWindowManagerDialog(
                                     onToggleEditLayoutMode(enabled)
                                     if (enabled) onDismiss()
                                 }
+                            )
+                        }
+                    }
+
+                    // 1b. Tùy chọn Ẩn / Hiện Thanh tiêu đề trên cùng (BUG-001)
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Hiển thị thanh tiêu đề phía trên",
+                                    color = Color.White,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Tắt để bản đồ thoáng tối đa (vẫn mở được mọi chức năng qua nút Menu ☰)",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 10.sp
+                                )
+                            }
+                            Switch(
+                                checked = hudConfig.showTopHeaderBar,
+                                onCheckedChange = onToggleShowTopHeaderBar
                             )
                         }
                     }

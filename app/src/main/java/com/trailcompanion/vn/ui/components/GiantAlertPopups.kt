@@ -207,9 +207,9 @@ fun GiantSafetyAndSystemPopups(
             },
             giantTitle = "MẤT SÓNG DI ĐỘNG!",
             giantMetric = "${healthState.cellularSignalLevel}/4 VẠCH",
-            detailMessage = "Thiết bị hiện không có kết nối mạng / sóng viễn thông.\n• Bản đồ Offline & vạch GPX/KML vẫn hoạt động.\n• Vị trí & ảnh chụp đang được lưu tạm, sẽ tự gửi bù cho đoàn ngay khi có sóng lại.",
+            detailMessage = "Thiết bị hiện không có kết nối mạng.\n• Chỉ các vùng bản đồ đã xem hoặc đã tải trước mới hiển thị khi offline.\n• GPS & vạch cung đường vẫn hoạt động; vị trí sẽ tự đồng bộ lại khi có sóng.",
             locationNote = formatLastKnownLocation(currentLocation),
-            primaryButtonText = "TIẾP TỤC CHẠY OFFLINE (ẨN 10 PHÚT)",
+            primaryButtonText = "TIẾP TỤC CHẠY OFFLINE",
             onPrimaryClick = onDismissLostSignal
         )
     }

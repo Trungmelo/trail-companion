@@ -129,15 +129,54 @@ fun SafetyAndModulesScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Bảo vệ Tai nạn (Gyroscope + G-Force)",
+                            text = "Bảo vệ Tai nạn (Cảm biến ngã xe)",
                             fontWeight = FontWeight.Bold,
                             color = Color(0xFFF87171),
-                            fontSize = 16.sp
+                            fontSize = 16.sp,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
                         )
                         Switch(
                             checked = safetyState.isMonitoringEnabled,
-                            onCheckedChange = onToggleCrashMonitoring
+                            onCheckedChange = { enabled ->
+                                onToggleCrashMonitoring(enabled)
+                                // BUG-009: Bật bảo vệ tai nạn thì tự đồng bộ bật chạy nền để hoạt động cả khi khóa màn hình
+                                if (enabled && !isBackgroundServiceActive) {
+                                    onToggleBackgroundService(true)
+                                }
+                            }
                         )
+                    }
+
+                    // BUG-009: Cảnh báo rõ ràng nếu Bảo vệ tai nạn đang bật nhưng Chế độ chạy nền đang tắt
+                    if (safetyState.isMonitoringEnabled && !isBackgroundServiceActive) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Card(
+                            shape = RoundedCornerShape(10.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF78350F))
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(
+                                    text = "⚠ Chế độ chạy nền đang TẮT: giám sát tai nạn sẽ tạm dừng khi bạn khóa màn hình điện thoại.",
+                                    color = Color(0xFFFDE047),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Button(
+                                    onClick = { onToggleBackgroundService(true) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF59E0B))
+                                ) {
+                                    Text(
+                                        text = "Bật chế độ chạy nền ngay",
+                                        color = Color(0xFF0F172A),
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
@@ -285,7 +324,7 @@ fun SafetyAndModulesScreen(
             }
         }
 
-        // 4. Khe cắm Module OBD-II Xe máy / Ô tô chừa sẵn cho bản update sau (Yêu cầu 5)
+        // 4. Kết nối thiết bị OBD-II đọc thông số xe (sắp ra mắt)
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -293,7 +332,7 @@ fun SafetyAndModulesScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Module OBD-II Xe máy / Ô tô (Chừa sẵn v2)",
+                        text = "Kết nối cảm biến xe OBD-II (Sắp ra mắt)",
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFFC084FC)
                     )
@@ -306,7 +345,7 @@ fun SafetyAndModulesScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Đã thiết kế sẵn giao diện `ObdModuleContract` đọc RPM, tốc độ ECU, nhiệt độ nước làm mát, điện áp ắc-quy và mã lỗi DTC để gắn nhanh ở bản cập nhật sau.",
+                        text = "Hỗ trợ kết nối đầu đọc Bluetooth ELM327 ở bản cập nhật tới để theo dõi vòng tua máy, nhiệt độ nước mát và điện áp ắc-quy ngay trên bản đồ.",
                         fontSize = 12.sp,
                         color = Color(0xFF94A3B8)
                     )

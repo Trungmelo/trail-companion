@@ -2,15 +2,18 @@ package com.trailcompanion.vn
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Groups
@@ -29,7 +32,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.trailcompanion.vn.map.contract.MapEngineKind
 import com.trailcompanion.vn.ui.MainViewModel
@@ -66,10 +71,27 @@ class MainActivity : ComponentActivity() {
                 val routeSelectorPromptToken by viewModel.routeSelectorPromptToken.collectAsStateWithLifecycle()
                 val routePlannerState by viewModel.routePlannerState.collectAsStateWithLifecycle()
                 val hudConfig by viewModel.hudConfig.collectAsStateWithLifecycle()
+                val isBottomPanelExpanded by viewModel.isBottomPanelExpanded.collectAsStateWithLifecycle()
+                val isLandscapeMode by viewModel.isLandscapeMode.collectAsStateWithLifecycle()
+                val offlineCacheStatus by viewModel.offlineCacheStatus.collectAsStateWithLifecycle()
                 val bannerMsg by viewModel.toastBanner.collectAsStateWithLifecycle()
 
                 var selectedTab by remember { mutableIntStateOf(0) }
                 val snackbarHostState = remember { SnackbarHostState() }
+
+                // BUG-008: Bấm nút Back ở các tab khác sẽ quay về tab Bản đồ thay vì thoát app
+                BackHandler(enabled = selectedTab != 0) {
+                    selectedTab = 0
+                }
+
+                // SUG-001: Chuyển nhanh màn hình Ngang / Dọc bằng nút riêng (không tự xoay khi nghiêng xe)
+                LaunchedEffect(isLandscapeMode) {
+                    requestedOrientation = if (isLandscapeMode) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    }
+                }
 
                 // Xin quyền GPS, Cuộc gọi khẩn cấp & Thông báo ngay lần mở đầu tiên
                 val initialPermissionsLauncher = rememberLauncherForActivityResult(
@@ -121,7 +143,6 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Scaffold(
-                    snackbarHost = { SnackbarHost(snackbarHostState) },
                     bottomBar = {
                         NavigationBar {
                             NavigationBarItem(
@@ -151,7 +172,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 ) { innerPadding ->
-                    Box(modifier = Modifier.padding(innerPadding)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                    ) {
                         when (selectedTab) {
                             0 -> MapRideScreen(
                                 mapState = mapState,
@@ -159,11 +184,24 @@ class MainActivity : ComponentActivity() {
                                 safetyState = safetyState,
                                 healthState = healthState,
                                 hudConfig = hudConfig,
+                                isBottomPanelExpanded = isBottomPanelExpanded,
+                                isLandscapeMode = isLandscapeMode,
+                                offlineCacheStatus = offlineCacheStatus,
                                 isImportingFromDrive = isImportingFromDrive,
                                 isEnrichingElevation = isEnrichingElevation,
                                 savedDynamicMaps = savedDynamicMaps,
                                 routeSelectorPromptToken = routeSelectorPromptToken,
                                 routePlannerState = routePlannerState,
+                                onBottomPanelExpandedChange = { expanded ->
+                                    viewModel.setBottomPanelExpanded(expanded)
+                                },
+                                onToggleLandscapeMode = { viewModel.toggleLandscapeMode() },
+                                onRefreshOfflineCacheSize = { viewModel.refreshOfflineCacheSize() },
+                                onDownloadOfflineMapArea = { bounds, both ->
+                                    viewModel.downloadOfflineMapArea(bounds, both)
+                                },
+                                onCancelOfflineMapDownload = { viewModel.cancelOfflineMapDownload() },
+                                onClearOfflineMapCache = { viewModel.clearOfflineMapCache() },
                                 onPickTrailFile = {
                                     openTrailFileLauncher.launch(arrayOf("*/*"))
                                 },
@@ -199,6 +237,9 @@ class MainActivity : ComponentActivity() {
                                 onToggleHudEditMode = { enabled ->
                                     viewModel.setHudEditLayoutMode(enabled)
                                 },
+                                onToggleShowTopHeaderBar = { show ->
+                                    viewModel.setShowTopHeaderBar(show)
+                                },
                                 onToggleHudWidgetVisible = { id, visible ->
                                     viewModel.setHudWidgetVisible(id, visible)
                                 },
@@ -226,6 +267,8 @@ class MainActivity : ComponentActivity() {
                                 onMapDraggedByUser = { viewModel.onMapDraggedByUser() },
                                 onMapSingleTap = { point -> viewModel.onMapTappedAt(point) },
                                 onRecenterLocation = { viewModel.recenterOnMyLocation() },
+                                onStartTripNavigation = { viewModel.startTripNavigation() },
+                                onStopTripNavigation = { viewModel.stopTripNavigation() },
                                 onZoomIn = { viewModel.zoomInMap() },
                                 onZoomOut = { viewModel.zoomOutMap() },
                                 onRouteSearchQueryChange = { q -> viewModel.updateRouteSearchQuery(q) },
@@ -253,7 +296,10 @@ class MainActivity : ComponentActivity() {
                                 onCancelPickingOnMap = { viewModel.cancelPickingOnMap() },
                                 onClearPlannedRoute = { viewModel.clearPlannedRoute() },
                                 onBuildPlannedRoute = { onSuccess ->
-                                    viewModel.buildAndApplyPlannedRoute(onSuccess)
+                                    viewModel.buildAndApplyPlannedRoute(onSuccess, allowStraightLineFallback = false)
+                                },
+                                onBuildOfflineStraightLineRoute = { onSuccess ->
+                                    viewModel.buildAndApplyPlannedRoute(onSuccess, allowStraightLineFallback = true)
                                 },
                                 onReportObstacle = { type, note ->
                                     viewModel.reportObstacleAtCurrentPosition(type, note)
@@ -323,6 +369,14 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                         }
+
+                        // BUG-013: Đặt thông báo ngắn ở phía trên cùng để KHÔNG BAO GIỜ che cảnh báo lệch tuyến / tiến độ ở đáy màn hình
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 64.dp, start = 8.dp, end = 8.dp)
+                        )
 
                         // Lớp phủ Khung Popup CỰC TO (Hết pin / Mất sóng / Đếm ngược Tai nạn SOS) đè lên mọi tab
                         GiantSafetyAndSystemPopups(

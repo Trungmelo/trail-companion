@@ -339,4 +339,119 @@ class CoreLogicUnitTest {
             assertTrue(layout.scale in com.trailcompanion.vn.core.model.MapHudConfig.MIN_SCALE..com.trailcompanion.vn.core.model.MapHudConfig.MAX_SCALE)
         }
     }
+
+    @Test
+    fun geoMath_tripNavigationHeadingSmoothingLookAheadAndTurnHint_workCorrectly() {
+        // 1. Làm mượt góc xoay qua mốc 355° -> 5° đi theo cung ngắn nhất (+10° chứ không quay ngược -350°)
+        assertEquals(10f, GeoMath.shortestAngleDeltaDegrees(355f, 5f), 0.01f)
+        assertEquals(-10f, GeoMath.shortestAngleDeltaDegrees(5f, 355f), 0.01f)
+        val smoothed = GeoMath.smoothHeadingDegrees(355f, 5f, alpha = 0.5f)
+        assertEquals(0f, GeoMath.shortestAngleDeltaDegrees(smoothed, 0f), 0.1f)
+
+        // 2. Tính điểm look-ahead 100m về hướng Bắc (0°)
+        val start = GeoPoint3D(11.9000, 108.4400, 1100.0)
+        val aheadNorth = GeoMath.destinationPoint(start, bearingDegrees = 0.0, distanceMeters = 100.0)
+        assertEquals(100.0, GeoMath.distanceMeters(start, aheadNorth), 1.5)
+        assertTrue(aheadNorth.latitude > start.latitude)
+        assertEquals(start.longitude, aheadNorth.longitude, 0.0001)
+
+        // 3. Phân biệt góc rẽ phải (+) và rẽ trái (-)
+        val mid = GeoPoint3D(11.9010, 108.4400, 1110.0)   // Đi hướng Bắc (~111m)
+        val rightPt = GeoPoint3D(11.9010, 108.4410, 1110.0) // Rẽ phải sang Đông (~+90°)
+        val leftPt = GeoPoint3D(11.9010, 108.4390, 1110.0)  // Rẽ trái sang Tây (~-90°)
+        assertTrue(GeoMath.signedTurnAngleDegrees(start, mid, rightPt) in 80.0..100.0)
+        assertTrue(GeoMath.signedTurnAngleDegrees(start, mid, leftPt) in -100.0..-80.0)
+
+        // 4. ComputeTripNavigationHint phát hiện khúc rẽ phải sắp tới trên tuyến
+        val trackRight = com.trailcompanion.vn.parser.TrailFileParser.buildTrailTrackFromSegments(
+            name = "Đèo thử nghiệm",
+            description = "",
+            format = com.trailcompanion.vn.core.model.TrailFormat.GPX,
+            segments = listOf(listOf(start, mid, rightPt)),
+            waypoints = emptyList()
+        )
+        val progress = GeoMath.computeRideProgress(
+            currentLocation = start,
+            speedKmh = 36f,
+            track = trackRight,
+            allObstacles = emptyList()
+        )
+        val hint = progress.tripNavigationHint
+        assertTrue(hint != null)
+        assertEquals(com.trailcompanion.vn.core.model.ManeuverDirection.TURN_RIGHT, hint!!.direction)
+        assertTrue(hint.distanceToManeuverMeters in 95.0..130.0)
+        assertTrue(hint.routeForwardBearingDegrees != null)
+        assertEquals(0f, GeoMath.shortestAngleDeltaDegrees(hint.routeForwardBearingDegrees!!, 0f), 3f)
+    }
+
+    @Test
+    fun testReportFixes_offRouteDistanceFormatAndDeduplicationAndStraightLineFlag() {
+        // BUG-015: Định dạng km cho khoảng cách lớn
+        assertEquals("212 km", GeoMath.formatDistance(211_912.0))
+        assertEquals("13.2 km", GeoMath.formatDistance(13_210.0))
+        assertEquals("1.56 km", GeoMath.formatDistance(1_560.0))
+        assertEquals("865 m", GeoMath.formatDistance(865.0))
+
+        // BUG-007: Khi đứng cách tuyến ~11km, quãng đường còn lại phải tính cả đoạn quay về tuyến (không còn "Còn 205m (0p)")
+        val routeA = GeoPoint3D(11.9000, 108.4400, 1100.0)
+        val routeB = GeoPoint3D(11.9080, 108.4400, 1120.0) // ~890m
+        val shortTrack = com.trailcompanion.vn.parser.TrailFileParser.buildTrailTrack(
+            name = "Short route",
+            description = "",
+            format = com.trailcompanion.vn.core.model.TrailFormat.ROUTE,
+            points = listOf(routeA, routeB),
+            waypoints = emptyList()
+        )
+        val farAwayUser = GeoPoint3D(11.8000, 108.4400, 1000.0) // Cách tuyến ~11.1 km
+        val progress = GeoMath.computeRideProgress(
+            currentLocation = farAwayUser,
+            speedKmh = 30f,
+            track = shortTrack,
+            allObstacles = emptyList()
+        )
+        assertTrue(progress.isOffRoute)
+        assertTrue(progress.offRouteDistanceMeters > 10_000.0)
+        assertTrue(progress.remainingDistanceMeters > 11_000.0)
+        assertTrue(progress.estimatedMinutesRemaining >= 20)
+        assertTrue(progress.offRouteBearingDegrees != null)
+
+        // BUG-003: Đường chim bay giữ cờ isStraightLineFallback qua snapshot và không sinh cảnh báo cua/dốc giả
+        val straightTrack = com.trailcompanion.vn.parser.TrailFileParser.buildTrailTrack(
+            name = "Đường chim bay",
+            description = "",
+            format = com.trailcompanion.vn.core.model.TrailFormat.ROUTE,
+            points = listOf(routeA, routeB),
+            waypoints = emptyList(),
+            isStraightLineFallback = true
+        )
+        assertTrue(straightTrack.isStraightLineFallback)
+        assertTrue(straightTrack.predictedHazards.isEmpty())
+        val map = com.trailcompanion.vn.core.model.DynamicTrailMap(
+            id = "straight-1",
+            title = "Đường chim bay",
+            sourceFormat = com.trailcompanion.vn.core.model.TrailFormat.ROUTE,
+            routes = listOf(straightTrack)
+        )
+        val restored = com.trailcompanion.vn.parser.TrailFileParser.fromSnapshot(
+            com.trailcompanion.vn.parser.TrailFileParser.toSnapshot(map)
+        )
+        assertTrue(restored.routes.first().isStraightLineFallback)
+
+        // BUG-011 / Minor: Khử trùng kết quả tìm kiếm Nominatim trùng tên & sát tọa độ
+        val dupJson = """
+            [
+              {"place_id": "1", "lat": "11.9420", "lon": "108.4540", "name": "Ga Đà Lạt", "display_name": "Ga Đà Lạt, Lâm Đồng"},
+              {"place_id": "2", "lat": "11.9421", "lon": "108.4541", "name": "Ga Đà Lạt", "display_name": "Ga Đà Lạt, Phường 10, Lâm Đồng"}
+            ]
+        """.trimIndent()
+        val deduped = com.trailcompanion.vn.routing.PlaceSearchAndRoutingService.parseNominatimSearchJson(dupJson)
+        assertEquals(1, deduped.size)
+
+        // BUG-001: Bố cục HUD mặc định gọn thoáng (ẩn nút phụ vào Menu, giữ Ô Tốc độ góc dưới trái)
+        val defaultHud = com.trailcompanion.vn.core.model.MapHudConfig()
+        assertEquals(false, defaultHud.layoutOf(com.trailcompanion.vn.core.model.HudWidgetId.ROUTE_SELECTOR).visible)
+        assertEquals(false, defaultHud.layoutOf(com.trailcompanion.vn.core.model.HudWidgetId.TILE_STYLE).visible)
+        assertEquals(true, defaultHud.layoutOf(com.trailcompanion.vn.core.model.HudWidgetId.SPEEDOMETER).visible)
+        assertTrue(defaultHud.layoutOf(com.trailcompanion.vn.core.model.HudWidgetId.SPEEDOMETER).offsetYFraction >= 0.70f)
+    }
 }

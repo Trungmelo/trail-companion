@@ -3,6 +3,7 @@ package com.trailcompanion.vn.core.util
 import com.trailcompanion.vn.core.model.ColoredTrackSegment
 import com.trailcompanion.vn.core.model.ElevationBand
 import com.trailcompanion.vn.core.model.GeoPoint3D
+import com.trailcompanion.vn.core.model.ManeuverDirection
 import com.trailcompanion.vn.core.model.ObstacleAlert
 import com.trailcompanion.vn.core.model.ObstacleSource
 import com.trailcompanion.vn.core.model.ObstacleType
@@ -10,7 +11,9 @@ import com.trailcompanion.vn.core.model.ObstacleVisibilityMode
 import com.trailcompanion.vn.core.model.RideProgressStats
 import com.trailcompanion.vn.core.model.TrailTrack
 import com.trailcompanion.vn.core.model.TrailWaypoint
+import com.trailcompanion.vn.core.model.TripNavigationHint
 import java.util.UUID
+import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
@@ -50,14 +53,198 @@ object GeoMath {
     }
 
     /**
+     * Chênh lệch góc rẽ có dấu (-180..+180 độ) tại đỉnh B của 3 điểm A -> B -> C:
+     * - Giá trị dương (+): rẽ phải
+     * - Giá trị âm (-): rẽ trái
+     */
+    fun signedTurnAngleDegrees(a: GeoPoint3D, b: GeoPoint3D, c: GeoPoint3D): Double {
+        val b1 = bearingDegrees(a, b)
+        val b2 = bearingDegrees(b, c)
+        var diff = (b2 - b1 + 540.0) % 360.0 - 180.0
+        if (diff <= -180.0) diff += 360.0
+        return diff
+    }
+
+    /**
      * Chênh lệch góc rẽ tuyệt đối (0..180 độ) tại đỉnh B của 3 điểm A -> B -> C.
      */
     fun turnAngleDeltaDegrees(a: GeoPoint3D, b: GeoPoint3D, c: GeoPoint3D): Double {
-        val b1 = bearingDegrees(a, b)
-        val b2 = bearingDegrees(b, c)
-        var diff = kotlin.math.abs(b2 - b1) % 360.0
-        if (diff > 180.0) diff = 360.0 - diff
-        return diff
+        return kotlin.math.abs(signedTurnAngleDegrees(a, b, c))
+    }
+
+    /**
+     * Chuẩn hóa góc phương vị về đoạn [0, 360).
+     */
+    fun normalizeDegrees(angle: Float): Float {
+        val mod = angle % 360f
+        return if (mod < 0f) mod + 360f else mod
+    }
+
+    /**
+     * Độ lệch góc ngắn nhất từ [fromDeg] sang [toDeg] trong khoảng (-180, +180].
+     */
+    fun shortestAngleDeltaDegrees(fromDeg: Float, toDeg: Float): Float {
+        var delta = (normalizeDegrees(toDeg) - normalizeDegrees(fromDeg) + 540f) % 360f - 180f
+        if (delta <= -180f) delta += 360f
+        return delta
+    }
+
+    /**
+     * Làm mượt góc hướng đi (Low-pass circular filter) xử lý chuẩn qua mốc 359° <-> 0°.
+     */
+    fun smoothHeadingDegrees(currentDeg: Float, targetDeg: Float, alpha: Float = 0.25f): Float {
+        val clampedAlpha = alpha.coerceIn(0.05f, 1.0f)
+        val delta = shortestAngleDeltaDegrees(currentDeg, targetDeg)
+        return normalizeDegrees(currentDeg + delta * clampedAlpha)
+    }
+
+    /**
+     * Tính tọa độ mới cách [origin] một khoảng [distanceMeters] theo hướng [bearingDegrees] (0..360°).
+     * Dùng để đẩy tâm camera về phía trước giống góc nhìn lái xe của Google Maps Trip.
+     */
+    fun destinationPoint(
+        origin: GeoPoint3D,
+        bearingDegrees: Double,
+        distanceMeters: Double
+    ): GeoPoint3D {
+        if (distanceMeters <= 0.1) return origin
+        val angularDist = distanceMeters / EARTH_RADIUS_METERS
+        val bearingRad = Math.toRadians(bearingDegrees)
+        val lat1 = Math.toRadians(origin.latitude)
+        val lon1 = Math.toRadians(origin.longitude)
+
+        val sinLat1 = sin(lat1)
+        val cosLat1 = cos(lat1)
+        val sinAd = sin(angularDist)
+        val cosAd = cos(angularDist)
+
+        val sinLat2 = (sinLat1 * cosAd + cosLat1 * sinAd * cos(bearingRad)).coerceIn(-1.0, 1.0)
+        val lat2 = asin(sinLat2)
+        val y = sin(bearingRad) * sinAd * cosLat1
+        val x = cosAd - sinLat1 * sinLat2
+        val lon2 = lon1 + atan2(y, x)
+
+        return origin.copy(
+            latitude = Math.toDegrees(lat2),
+            longitude = ((Math.toDegrees(lon2) + 540.0) % 360.0) - 180.0
+        )
+    }
+
+    /**
+     * Tính chỉ dẫn rẽ tiếp theo & hướng tuyến phía trước cho chế độ Trip kiểu Google Maps.
+     */
+    fun computeTripNavigationHint(
+        currentLocation: GeoPoint3D,
+        track: TrailTrack?,
+        nearestIndex: Int,
+        cumulativeAtPoint: DoubleArray,
+        remainingDistanceMeters: Double,
+        offRouteDistanceMeters: Double,
+        isOffRoute: Boolean
+    ): TripNavigationHint {
+        if (track == null || track.points.size < 2) {
+            return TripNavigationHint(
+                direction = ManeuverDirection.STRAIGHT,
+                distanceToManeuverMeters = 0.0,
+                primaryInstructionVn = "Đang di chuyển tự do",
+                secondaryDetailVn = "Bản đồ tự xoay theo hướng đi của bạn"
+            )
+        }
+
+        val pts = track.points
+        val safeNearest = nearestIndex.coerceIn(0, pts.lastIndex)
+
+        // Tính hướng tuyến phía trước (chọn điểm cách hiện tại tối thiểu 25m để tránh nhiễu góc quá gần)
+        var forwardIdx = min(safeNearest + 1, pts.lastIndex)
+        while (forwardIdx < pts.lastIndex && distanceMeters(pts[safeNearest], pts[forwardIdx]) < 25.0) {
+            forwardIdx++
+        }
+        val routeForwardBearing = if (forwardIdx > safeNearest) {
+            bearingDegrees(pts[safeNearest], pts[forwardIdx]).toFloat()
+        } else if (safeNearest > 0) {
+            bearingDegrees(pts[safeNearest - 1], pts[safeNearest]).toFloat()
+        } else {
+            null
+        }
+
+        if (isOffRoute) {
+            val backBearing = bearingDegrees(currentLocation, pts[safeNearest]).toFloat()
+            val dirText = compassCardinalVn(backBearing)
+            return TripNavigationHint(
+                direction = ManeuverDirection.OFF_ROUTE,
+                distanceToManeuverMeters = offRouteDistanceMeters,
+                primaryInstructionVn = "Về tuyến (hướng $dirText)",
+                secondaryDetailVn = "Cách tuyến ${formatDistance(offRouteDistanceMeters)} • ${track.name}",
+                routeForwardBearingDegrees = backBearing
+            )
+        }
+
+        if (remainingDistanceMeters <= 120.0) {
+            return TripNavigationHint(
+                direction = ManeuverDirection.ARRIVE,
+                distanceToManeuverMeters = remainingDistanceMeters,
+                primaryInstructionVn = "Sắp tới điểm kết thúc",
+                secondaryDetailVn = track.name,
+                routeForwardBearingDegrees = routeForwardBearing
+            )
+        }
+
+        // Quét về phía trước tối đa 2.000m để tìm khúc rẽ rõ rệt đầu tiên
+        val baseDist = cumulativeAtPoint.getOrElse(safeNearest) { 0.0 }
+        var detectedDirection: ManeuverDirection? = null
+        var detectedDistance = 0.0
+        var detectedAngleAbs = 0.0
+
+        for (i in max(1, safeNearest + 1) until pts.lastIndex) {
+            val distAhead = cumulativeAtPoint[i] - baseDist
+            if (distAhead < 18.0) continue
+            if (distAhead > 2_000.0) break
+
+            // Lấy 2 điểm trước & sau cách đỉnh tối thiểu ~20m để tránh nhiễu GPS dày điểm
+            var prevIdx = i - 1
+            while (prevIdx > 0 && distanceMeters(pts[prevIdx], pts[i]) < 20.0) {
+                prevIdx--
+            }
+            var nextIdx = i + 1
+            while (nextIdx < pts.lastIndex && distanceMeters(pts[i], pts[nextIdx]) < 20.0) {
+                nextIdx++
+            }
+
+            val signedAngle = signedTurnAngleDegrees(pts[prevIdx], pts[i], pts[nextIdx])
+            val absAngle = kotlin.math.abs(signedAngle)
+            if (absAngle >= 32.0) {
+                detectedDirection = when {
+                    signedAngle <= -100.0 -> ManeuverDirection.SHARP_LEFT
+                    signedAngle <= -45.0 -> ManeuverDirection.TURN_LEFT
+                    signedAngle < -32.0 -> ManeuverDirection.SLIGHT_LEFT
+                    signedAngle >= 100.0 -> ManeuverDirection.SHARP_RIGHT
+                    signedAngle >= 45.0 -> ManeuverDirection.TURN_RIGHT
+                    else -> ManeuverDirection.SLIGHT_RIGHT
+                }
+                detectedDistance = distAhead
+                detectedAngleAbs = absAngle
+                break
+            }
+        }
+
+        return if (detectedDirection != null) {
+            val angleSuffix = if (detectedAngleAbs >= 90.0) " (${detectedAngleAbs.roundToInt()}°)" else ""
+            TripNavigationHint(
+                direction = detectedDirection,
+                distanceToManeuverMeters = detectedDistance,
+                primaryInstructionVn = "${detectedDirection.labelVn}$angleSuffix",
+                secondaryDetailVn = "Theo tuyến ${track.name}",
+                routeForwardBearingDegrees = routeForwardBearing
+            )
+        } else {
+            TripNavigationHint(
+                direction = ManeuverDirection.STRAIGHT,
+                distanceToManeuverMeters = remainingDistanceMeters,
+                primaryInstructionVn = "Tiếp tục đi thẳng",
+                secondaryDetailVn = "Theo tuyến ${track.name}",
+                routeForwardBearingDegrees = routeForwardBearing
+            )
+        }
     }
 
     /**
@@ -288,8 +475,8 @@ object GeoMath {
                     }
                 }
 
-                // 2. Phát hiện khúc cua gắt / cua tay áo (góc ngoặt >= 85 độ)
-                if (i < points.size - 1) {
+                // 2. Phát hiện khúc cua gắt / cua tay áo (góc ngoặt >= 85 độ, bỏ qua 40m đầu tuyến tránh báo giả)
+                if (i < points.size - 1 && cumulativeDist >= 40.0) {
                     val next = points[i + 1]
                     val turnAngle = turnAngleDeltaDegrees(prev, curr, next)
                     if (turnAngle >= 85.0 && (cumulativeDist - lastSharpTurnDist) >= 300.0) {
@@ -403,7 +590,16 @@ object GeoMath {
                 currentSpeedKmh = speedKmh,
                 currentAltitudeMeters = currentLocation.altitudeMeters,
                 nearestUpcomingObstacle = upcomingPair?.first,
-                distanceToUpcomingObstacleMeters = upcomingPair?.second
+                distanceToUpcomingObstacleMeters = upcomingPair?.second,
+                tripNavigationHint = computeTripNavigationHint(
+                    currentLocation = currentLocation,
+                    track = null,
+                    nearestIndex = 0,
+                    cumulativeAtPoint = DoubleArray(0),
+                    remainingDistanceMeters = 0.0,
+                    offRouteDistanceMeters = 0.0,
+                    isOffRoute = false
+                )
             )
         }
 
@@ -423,7 +619,20 @@ object GeoMath {
         }
 
         val traveled = cumulativeAtPoint[nearestIndex]
-        val remaining = max(0.0, track.totalDistanceMeters - traveled)
+        val routeRemaining = max(0.0, track.totalDistanceMeters - traveled)
+        val offRoute = minDistanceToTrack > 100.0
+        val offRouteBearing = if (offRoute) {
+            bearingDegrees(currentLocation, track.points[nearestIndex]).toFloat()
+        } else {
+            null
+        }
+
+        // BUG-007: Khi đang lệch tuyến, phải cộng cả khoảng cách quay về tuyến để không báo nhầm "Còn 205m (0p)" khi cách tuyến hàng km!
+        val remaining = if (offRoute) {
+            routeRemaining + minDistanceToTrack
+        } else {
+            routeRemaining
+        }
 
         // Tính tổng cao độ leo thêm ở phần đường còn lại để ước lượng ETA sát thực tế đèo dốc
         var remainingAscent = 0.0
@@ -444,6 +653,16 @@ object GeoMath {
             track.points[nearestIndex].altitudeMeters
         }
 
+        val tripHint = computeTripNavigationHint(
+            currentLocation = currentLocation,
+            track = track,
+            nearestIndex = nearestIndex,
+            cumulativeAtPoint = cumulativeAtPoint,
+            remainingDistanceMeters = remaining,
+            offRouteDistanceMeters = minDistanceToTrack,
+            isOffRoute = offRoute
+        )
+
         return RideProgressStats(
             currentLocation = currentLocation,
             currentSpeedKmh = speedKmh,
@@ -452,17 +671,34 @@ object GeoMath {
             remainingDistanceMeters = remaining,
             estimatedMinutesRemaining = etaMinutes,
             offRouteDistanceMeters = minDistanceToTrack,
-            isOffRoute = minDistanceToTrack > 100.0,
+            offRouteBearingDegrees = offRouteBearing,
+            isOffRoute = offRoute,
             nearestUpcomingObstacle = upcomingPair?.first,
-            distanceToUpcomingObstacleMeters = upcomingPair?.second
+            distanceToUpcomingObstacleMeters = upcomingPair?.second,
+            tripNavigationHint = tripHint
         )
     }
 
+    fun compassCardinalVn(degrees: Float): String {
+        val norm = normalizeDegrees(degrees)
+        return when {
+            norm < 22.5f || norm >= 337.5f -> "Bắc"
+            norm < 67.5f -> "Đông Bắc"
+            norm < 112.5f -> "Đông"
+            norm < 157.5f -> "Đông Nam"
+            norm < 202.5f -> "Nam"
+            norm < 247.5f -> "Tây Nam"
+            norm < 292.5f -> "Tây"
+            else -> "Tây Bắc"
+        }
+    }
+
     fun formatDistance(meters: Double): String {
-        return if (meters >= 1000.0) {
-            String.format("%.2f km", meters / 1000.0)
-        } else {
-            "${meters.roundToInt()} m"
+        return when {
+            meters >= 100_000.0 -> "${(meters / 1000.0).roundToInt()} km"
+            meters >= 10_000.0 -> String.format("%.1f km", meters / 1000.0)
+            meters >= 1_000.0 -> String.format("%.2f km", meters / 1000.0)
+            else -> "${meters.roundToInt()} m"
         }
     }
 

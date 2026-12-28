@@ -618,14 +618,16 @@ object TrailFileParser {
         description: String,
         format: TrailFormat,
         points: List<GeoPoint3D>,
-        waypoints: List<TrailWaypoint>
+        waypoints: List<TrailWaypoint>,
+        isStraightLineFallback: Boolean = false
     ): TrailTrack = buildTrailTrackFromSegments(
         name = name,
         description = description,
         folderName = "",
         format = format,
         segments = if (points.size >= 2) listOf(points) else emptyList(),
-        waypoints = waypoints
+        waypoints = waypoints,
+        isStraightLineFallback = isStraightLineFallback
     )
 
     internal fun buildTrailTrackFromSegments(
@@ -635,7 +637,8 @@ object TrailFileParser {
         folderName: String = "",
         format: TrailFormat,
         segments: List<List<GeoPoint3D>>,
-        waypoints: List<TrailWaypoint>
+        waypoints: List<TrailWaypoint>,
+        isStraightLineFallback: Boolean = false
     ): TrailTrack {
         val validSegments = segments.filter { it.size >= 2 }
         val flatPoints = validSegments.flatten()
@@ -664,7 +667,11 @@ object TrailFileParser {
 
         val hasElevation = flatPoints.any { abs(it.altitudeMeters) > 0.5 }
         val coloredSegments = GeoMath.buildElevationColoredSegmentsForSegments(validSegments)
-        val hazards = GeoMath.predictRouteHazardsForSegments(validSegments, waypoints)
+        val hazards = if (isStraightLineFallback) {
+            emptyList()
+        } else {
+            GeoMath.predictRouteHazardsForSegments(validSegments, waypoints)
+        }
 
         return TrailTrack(
             id = id,
@@ -682,7 +689,8 @@ object TrailFileParser {
             maxAltitudeMeters = maxAlt,
             totalAscentMeters = ascent,
             totalDescentMeters = descent,
-            hasElevationData = hasElevation
+            hasElevationData = hasElevation,
+            isStraightLineFallback = isStraightLineFallback
         )
     }
 
@@ -698,7 +706,8 @@ object TrailFileParser {
                     description = route.description,
                     folderName = route.folderName,
                     segments = route.segments,
-                    waypoints = route.waypoints
+                    waypoints = route.waypoints,
+                    isStraightLineFallback = route.isStraightLineFallback
                 )
             },
             sharedWaypoints = map.sharedWaypoints,
@@ -718,7 +727,8 @@ object TrailFileParser {
                 folderName = r.folderName,
                 format = format,
                 segments = r.segments,
-                waypoints = r.waypoints
+                waypoints = r.waypoints,
+                isStraightLineFallback = r.isStraightLineFallback
             )
         }
         return DynamicTrailMap(

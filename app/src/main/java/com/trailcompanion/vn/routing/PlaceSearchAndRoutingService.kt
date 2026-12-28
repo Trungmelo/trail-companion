@@ -15,13 +15,22 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+/**
+ * Lỗi chuyên biệt khi không thể kết nối máy chủ tính tuyến đường bộ (Offline / Mất mạng).
+ */
+class OfflineRoutingUnavailableException(message: String) : IOException(message)
 
 /**
  * Dịch vụ Tìm kiếm địa điểm & Lập lộ trình đa điểm dừng (Điểm đầu → Các điểm ở giữa → Điểm cuối):
@@ -88,10 +97,24 @@ object PlaceSearchAndRoutingService {
 
             val url =
                 "https://nominatim.openstreetmap.org/search?format=jsonv2&q=$encoded&limit=6&addressdetails=1&accept-language=vi$viewboxParam"
-            val body = httpGetString(url)
+            val body = try {
+                httpGetString(url)
+            } catch (e: UnknownHostException) {
+                throw IOException(OFFLINE_SEARCH_ERROR_VN, e)
+            } catch (e: ConnectException) {
+                throw IOException(OFFLINE_SEARCH_ERROR_VN, e)
+            } catch (e: SocketTimeoutException) {
+                throw IOException("Kết nối tìm kiếm bị quá thời gian. Vui lòng thử lại hoặc nhập tọa độ trực tiếp (VD: 11.94, 108.45).", e)
+            }
             parseNominatimSearchJson(body)
         }
     }
+
+    const val OFFLINE_SEARCH_ERROR_VN =
+        "Không có kết nối mạng để tìm theo tên địa điểm. Bạn vẫn có thể nhập tọa độ trực tiếp (VD: 11.94, 108.45) hoặc chấm trên bản đồ."
+
+    const val OFFLINE_ROUTING_ERROR_VN =
+        "Cần có kết nối mạng để lập lộ trình theo đường bộ thực tế. Nếu chỉ cần xem hướng tham khảo, bạn có thể chọn 'Vẽ đường chim bay (Offline)'."
 
     /**
      * Tra nhanh tên địa điểm gần nhất khi người dùng chạm trực tiếp lên bản đồ.
@@ -119,8 +142,14 @@ object PlaceSearchAndRoutingService {
 
     /**
      * Lập lộ trình đi qua lần lượt tất cả các điểm dừng (Điểm đầu → Điểm giữa 1, 2... → Điểm cuối).
+     *
+     * BUG-003: Mặc định KHÔNG tự vẽ đường thẳng khi mất mạng mà báo lỗi rõ ràng để tránh dẫn sai đường.
+     * Chỉ khi người dùng chủ động chọn [allowStraightLineFallback] = true mới vẽ "Đường chim bay" nét đứt.
      */
-    suspend fun buildRouteTrack(stops: List<RouteStop>): Result<TrailTrack> = withContext(Dispatchers.IO) {
+    suspend fun buildRouteTrack(
+        stops: List<RouteStop>,
+        allowStraightLineFallback: Boolean = false
+    ): Result<TrailTrack> = withContext(Dispatchers.IO) {
         runCatching {
             require(stops.size >= 2) { "Cần chọn ít nhất Điểm đầu và Điểm cuối hành trình." }
 
@@ -129,21 +158,29 @@ object PlaceSearchAndRoutingService {
             }
 
             var usedOfflineFallback = false
-            val rawRoutePoints: List<GeoPoint3D> = runCatching {
-                val osrmUrl =
-                    "https://router.project-osrm.org/route/v1/driving/$coordList?overview=full&geometries=geojson&steps=false"
-                val osrmJson = httpGetString(osrmUrl, timeoutMs = 14_000)
-                val parsed = parseOsrmRouteGeoJson(osrmJson)
-                if (parsed.size >= 2) parsed else error("OSRM không trả về tọa độ tuyến đường.")
-            }.getOrElse {
+            val rawRoutePoints: List<GeoPoint3D> = if (allowStraightLineFallback) {
                 usedOfflineFallback = true
                 buildInterpolatedStraightRoute(stops.map { it.point })
+            } else {
+                try {
+                    val osrmUrl =
+                        "https://router.project-osrm.org/route/v1/driving/$coordList?overview=full&geometries=geojson&steps=false"
+                    val osrmJson = httpGetString(osrmUrl, timeoutMs = 14_000)
+                    val parsed = parseOsrmRouteGeoJson(osrmJson)
+                    if (parsed.size >= 2) parsed else error("Không tìm thấy đường bộ nối các điểm đã chọn.")
+                } catch (e: IOException) {
+                    throw OfflineRoutingUnavailableException(OFFLINE_ROUTING_ERROR_VN)
+                }
             }
 
-            // Nạp thêm cao độ thực tế từ Open-Meteo để có phân màu đèo dốc 4 bậc & lát cắt cao độ
-            val pointsWithElevation = runCatching {
-                enrichRouteWithElevations(rawRoutePoints)
-            }.getOrDefault(rawRoutePoints)
+            // Nạp thêm cao độ thực tế từ Open-Meteo (chỉ gọi khi đang online — tránh chờ timeout khi vẽ đường chim bay)
+            val pointsWithElevation = if (usedOfflineFallback) {
+                rawRoutePoints
+            } else {
+                runCatching {
+                    enrichRouteWithElevations(rawRoutePoints)
+                }.getOrDefault(rawRoutePoints)
+            }
 
             val waypoints = stops.mapIndexed { idx, stop ->
                 val prefix = when (idx) {
@@ -161,13 +198,18 @@ object PlaceSearchAndRoutingService {
             val startName = stops.first().name
             val endName = stops.last().name
             val midCount = max(0, stops.size - 2)
-            val routeTitle = if (midCount > 0) {
+            val baseTitle = if (midCount > 0) {
                 "$startName → $endName (+$midCount điểm giữa)"
             } else {
                 "$startName → $endName"
             }
+            val routeTitle = if (usedOfflineFallback) {
+                "Đường chim bay: $baseTitle"
+            } else {
+                baseTitle
+            }
             val desc = if (usedOfflineFallback) {
-                "Lộ trình nối thẳng giữa ${stops.size} điểm (không kết nối được máy chủ chỉ đường)."
+                "Đường chim bay nối thẳng tham khảo hướng (KHÔNG phải đường đi thực tế)."
             } else {
                 "Lộ trình đường bộ đi qua ${stops.size} điểm dừng."
             }
@@ -177,7 +219,8 @@ object PlaceSearchAndRoutingService {
                 description = desc,
                 format = TrailFormat.ROUTE,
                 points = pointsWithElevation,
-                waypoints = waypoints
+                waypoints = waypoints,
+                isStraightLineFallback = usedOfflineFallback
             )
         }
     }
@@ -201,6 +244,14 @@ object PlaceSearchAndRoutingService {
             } else {
                 String.format(Locale.US, "%.5f, %.5f", lat, lon)
             }
+            val point = GeoPoint3D(latitude = lat, longitude = lon)
+            // Khử trùng kết quả tìm kiếm giống hệt nhau nằm sát nhau (< 60m)
+            val isDuplicate = results.any { existing ->
+                existing.name.equals(shortName, ignoreCase = true) &&
+                    GeoMath.distanceMeters(existing.point, point) < 60.0
+            }
+            if (isDuplicate) return@forEachIndexed
+
             val id = item["place_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
                 ?: "nom-$i-$lat-$lon"
             results.add(
@@ -208,7 +259,7 @@ object PlaceSearchAndRoutingService {
                     id = id,
                     name = shortName,
                     displayAddress = address,
-                    point = GeoPoint3D(latitude = lat, longitude = lon)
+                    point = point
                 )
             )
         }
