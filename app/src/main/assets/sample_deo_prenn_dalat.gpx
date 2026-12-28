@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="TrailCompanionVN" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata>
+    <name>Cung Đèo Prenn - Đà Lạt (Mẫu thử nghiệm cao độ)</name>
+    <desc>Lộ trình mẫu leo đèo từ chân đèo Prenn lên trung tâm Đà Lạt với dữ liệu phân tầng cao độ và khúc cua tay áo.</desc>
+  </metadata>
+  <wpt lat="11.8842" lon="108.4315">
+    <ele>980</ele>
+    <name>Chân Đèo Prenn - Trạm tập kết</name>
+    <desc>Điểm xuất phát kiểm tra phanh và bộ đàm</desc>
+  </wpt>
+  <wpt lat="11.9035" lon="108.4398">
+    <ele>1245</ele>
+    <name>Cảnh báo: Khúc cua gắt &amp; Đá rơi mùa mưa</name>
+    <desc>Khu vực vách taluy dễ có đá lăn và mặt đường trơn</desc>
+  </wpt>
+  <wpt lat="11.9182" lon="108.4446">
+    <ele>1410</ele>
+    <name>Thác Datanla - Điểm dừng nghỉ chụp ảnh</name>
+    <desc>Trạm dừng chân giữa đèo</desc>
+  </wpt>
+  <wpt lat="11.9404" lon="108.4383">
+    <ele>1505</ele>
+    <name>Đỉnh đèo - Cổng vào TP. Đà Lạt</name>
+    <desc>Kết thúc đoạn leo đèo</desc>
+  </wpt>
+  <trk>
+    <name>Đèo Prenn - Đà Lạt</name>
+    <trkseg>
+      <trkpt lat="11.8810" lon="108.4290"><ele>285</ele></trkpt>
+      <trkpt lat="11.8842" lon="108.4315"><ele>420</ele></trkpt>
+      <trkpt lat="11.8885" lon="108.4342"><ele>590</ele></trkpt>
+      <trkpt lat="11.8924" lon="108.4368"><ele>760</ele></trkpt>
+      <trkpt lat="11.8965" lon="108.4395"><ele>910</ele></trkpt>
+      <!-- Khúc cua tay áo gắt để test tự động phát hiện chướng ngại địa hình -->
+      <trkpt lat="11.8998" lon="108.4418"><ele>1040</ele></trkpt>
+      <trkpt lat="11.8992" lon="108.4382"><ele>1135</ele></trkpt>
+      <trkpt lat="11.9035" lon="108.4398"><ele>1245</ele></trkpt>
+      <trkpt lat="11.9089" lon="108.4430"><ele>1330</ele></trkpt>
+      <trkpt lat="11.9140" lon="108.4452"><ele>1385</ele></trkpt>
+      <trkpt lat="11.9182" lon="108.4446"><ele>1410</ele></trkpt>
+      <trkpt lat="11.9245" lon="108.4435"><ele>1455</ele></trkpt>
+      <trkpt lat="11.9310" lon="108.4412"><ele>1490</ele></trkpt>
+      <trkpt lat="11.9362" lon="108.4395"><ele>1515</ele></trkpt>
+      <trkpt lat="11.9404" lon="108.4383"><ele>1535</ele></trkpt>
+    </trkseg>
+  </trk>
+</gpx>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TrailCompanion VN</string>
+    <string name="tracking_notification_channel">Theo dõi hành trình GPS</string>
+    <string name="sos_notification_channel">Cảnh báo khẩn cấp SOS</string>
+</resources>

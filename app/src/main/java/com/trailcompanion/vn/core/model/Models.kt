@@ -1,0 +1,224 @@
+package com.trailcompanion.vn.core.model
+
+import kotlinx.serialization.Serializable
+
+/**
+ * Tọa độ chuẩn WGS84 kèm cao độ (m) dùng chung độc lập với mọi Engine bản đồ
+ * (osmdroid, MapLibre hoặc Google Maps sau này).
+ */
+@Serializable
+data class GeoPoint3D(
+    val latitude: Double,
+    val longitude: Double,
+    val altitudeMeters: Double = 0.0,
+    val timestampEpochMs: Long = 0L
+)
+
+/**
+ * Bậc chia cao độ đơn giản, dễ liếc nhìn nhanh khi đang chạy xe ngoài trời nắng.
+ */
+enum class ElevationBand(
+    val labelVn: String,
+    val rangeText: String,
+    val colorArgb: Int
+) {
+    LOW_FLAT(
+        labelVn = "Thấp / Bằng",
+        rangeText = "< 400m",
+        colorArgb = 0xFF16A34A.toInt() // Xanh lá đậm rõ nét
+    ),
+    MID_HILL(
+        labelVn = "Trung du / Đồi",
+        rangeText = "400m – 900m",
+        colorArgb = 0xFFEAB308.toInt() // Vàng nắng
+    ),
+    HIGH_PASS(
+        labelVn = "Đèo cao",
+        rangeText = "900m – 1.400m",
+        colorArgb = 0xFFF97316.toInt() // Cam nổi bật
+    ),
+    PEAK_EXTREME(
+        labelVn = "Đỉnh cao / Dốc gắt",
+        rangeText = "> 1.400m",
+        colorArgb = 0xFFDC2626.toInt() // Đỏ cảnh báo
+    );
+
+    companion object {
+        fun fromAltitudeAndSlope(altitudeMeters: Double, slopePercent: Double = 0.0): ElevationBand {
+            if (kotlin.math.abs(slopePercent) >= 14.0 || altitudeMeters >= 1400.0) {
+                return PEAK_EXTREME
+            }
+            return when {
+                altitudeMeters >= 900.0 || kotlin.math.abs(slopePercent) >= 9.0 -> HIGH_PASS
+                altitudeMeters >= 400.0 || kotlin.math.abs(slopePercent) >= 4.5 -> MID_HILL
+                else -> LOW_FLAT
+            }
+        }
+    }
+}
+
+/**
+ * Một đoạn nhỏ trên vạch lộ trình đã được gán bậc màu cao độ & độ dốc.
+ */
+data class ColoredTrackSegment(
+    val points: List<GeoPoint3D>,
+    val band: ElevationBand,
+    val averageSlopePercent: Double
+)
+
+@Serializable
+data class TrailWaypoint(
+    val name: String,
+    val description: String = "",
+    val point: GeoPoint3D
+)
+
+enum class TrailFormat {
+    GPX, KML, KMZ
+}
+
+data class TrailTrack(
+    val id: String,
+    val name: String,
+    val description: String,
+    val format: TrailFormat,
+    val points: List<GeoPoint3D>,
+    val waypoints: List<TrailWaypoint>,
+    val coloredSegments: List<ColoredTrackSegment>,
+    val predictedHazards: List<ObstacleAlert>,
+    val totalDistanceMeters: Double,
+    val minAltitudeMeters: Double,
+    val maxAltitudeMeters: Double,
+    val totalAscentMeters: Double,
+    val totalDescentMeters: Double
+)
+
+@Serializable
+enum class ObstacleType(val titleVn: String, val badgeText: String) {
+    SHARP_TURN("Khúc cua gắt / Cua tay áo", "CUA GẮT"),
+    STEEP_SLOPE("Đèo dốc cao (>10%)", "DỐC GẮT"),
+    LANDSLIDE_ROCK("Sạt lở / Đá rơi", "SẠT LỞ"),
+    POTHOLE_BAD_ROAD("Ổ gà / Đường xấu", "ĐƯỜNG XẤU"),
+    FLOOD_STREAM("Ngập nước / Qua suối", "NGẬP/SUỐI"),
+    TREE_CONSTRUCTION("Cây đổ / Công trình", "VẬT CẢN"),
+    CHECKPOINT_NOTE("Điểm lưu ý trên map", "LƯU Ý"),
+    SOS_ACCIDENT("Tín hiệu gặp nạn SOS!", "SOS")
+}
+
+@Serializable
+enum class ObstacleSource {
+    AUTO_PREDICTED_FROM_MAP,
+    TEAMMATE_REPORTED
+}
+
+@Serializable
+data class ObstacleAlert(
+    val id: String,
+    val type: ObstacleType,
+    val title: String,
+    val description: String,
+    val point: GeoPoint3D,
+    val reportedBy: String,
+    val source: ObstacleSource,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val distanceAlongTrackMeters: Double = 0.0
+)
+
+/**
+ * Thông tin thành viên trong phòng chạy chung (đồng bộ qua MQTT mã hóa AES-256).
+ */
+@Serializable
+data class GroupMember(
+    val memberId: String,
+    val displayName: String,
+    val phoneHint: String = "",
+    val point: GeoPoint3D,
+    val speedKmh: Float = 0f,
+    val batteryPercent: Int = 100,
+    val isSosActive: Boolean = false,
+    val lastUpdatedMs: Long = System.currentTimeMillis(),
+    val isSimulated: Boolean = false
+)
+
+/**
+ * Bạn đồng hành đã chọn từ Danh bạ (Contacts) để mời nhanh mã phòng.
+ */
+@Serializable
+data class ContactBuddy(
+    val id: String,
+    val name: String,
+    val phoneNumber: String
+)
+
+/**
+ * Tiến độ di chuyển thực tế của người dùng trên cung đường (Yêu cầu 3).
+ */
+data class RideProgressStats(
+    val currentLocation: GeoPoint3D? = null,
+    val currentSpeedKmh: Float = 0f,
+    val currentAltitudeMeters: Double = 0.0,
+    val traveledDistanceMeters: Double = 0.0,
+    val remainingDistanceMeters: Double = 0.0,
+    val estimatedMinutesRemaining: Int = 0,
+    val offRouteDistanceMeters: Double = 0.0,
+    val isOffRoute: Boolean = false,
+    val nearestUpcomingObstacle: ObstacleAlert? = null,
+    val distanceToUpcomingObstacleMeters: Double? = null
+)
+
+/**
+ * Bản ghi ảnh chụp hành trình kèm vị trí, thời gian, cao độ & dự đoán vật thể AI (Yêu cầu 4).
+ */
+@Serializable
+data class DetectedObjectTag(
+    val labelEn: String,
+    val labelVn: String,
+    val confidencePercent: Int
+)
+
+@Serializable
+data class CapturedPhotoRecord(
+    val id: String,
+    val filePath: String,
+    val point: GeoPoint3D,
+    val capturedAtMs: Long,
+    val formattedTime: String,
+    val detectedObjects: List<DetectedObjectTag>,
+    val summaryTextVn: String,
+    val sharedToRoom: Boolean = false
+)
+
+/**
+ * Trạng thái độ rung xe & phát hiện tai nạn từ Gyroscope + Accelerometer (Yêu cầu 6).
+ */
+enum class VibrationLevel(val labelVn: String) {
+    STATIONARY("Đứng yên"),
+    SMOOTH_RIDE("Chạy êm"),
+    ROUGH_TERRAIN("Đường xóc / Rung mạnh"),
+    SEVERE_IMPACT("Chấn động mạnh / Nghi ngã xe!")
+}
+
+data class MotionSafetyState(
+    val isMonitoringEnabled: Boolean = true,
+    val gyroMagnitudeRadPerSec: Float = 0f,
+    val accelGForce: Float = 1.0f,
+    val tiltAngleDegrees: Float = 0f,
+    val vibrationLevel: VibrationLevel = VibrationLevel.STATIONARY,
+    val secondsSinceLastUserTouch: Long = 0L,
+    val sosCountdownSeconds: Int? = null, // Khác null nghĩa là đang đếm ngược gọi cấp cứu
+    val triggerReason: String = "",
+    val emergencyPhoneNumber: String = "115"
+)
+
+/**
+ * Trạng thái Pin & Sóng để bật Popup cảnh báo CỰC TO (Yêu cầu 7).
+ */
+data class SystemHealthState(
+    val batteryPercent: Int = 100,
+    val isCharging: Boolean = false,
+    val cellularSignalLevel: Int = 4, // 0..4 vạch
+    val hasNetworkConnection: Boolean = true,
+    val isCellularOutOfService: Boolean = false,
+    val showGiantLowBatteryPopup: Boolean = false,
+    val showGiantLostSignalPopup: Boolean = false
+)

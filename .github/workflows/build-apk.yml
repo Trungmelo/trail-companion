@@ -1,0 +1,48 @@
+name: Build Android APK (TrailCompanion VN)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Cài đặt Android SDK & chấp nhận bản quyền SDK tự động
+        uses: android-actions/setup-android@v3
+
+      - name: Cài đặt Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Chạy Unit Tests (AES-256 & Phân tích cao độ/chướng ngại vật)
+        run: gradle testDebugUnitTest
+
+      - name: Đóng gói file cài đặt APK (Debug & Release)
+        run: gradle assembleDebug assembleRelease
+
+      - name: Xuất file cài đặt TrailCompanionVN-Debug.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrailCompanionVN-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Xuất file cài đặt TrailCompanionVN-Release.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrailCompanionVN-release-apk
+          path: app/build/outputs/apk/release/*.apk
