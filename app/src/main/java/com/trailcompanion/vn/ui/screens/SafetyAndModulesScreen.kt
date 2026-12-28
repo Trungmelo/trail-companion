@@ -141,12 +141,18 @@ fun SafetyAndModulesScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+                    val verificationNote = if (safetyState.isVerifyingImpactStillness) {
+                        "\n• Trạng thái: Đang xác minh 5s sau chấn động..."
+                    } else {
+                        ""
+                    }
                     Text(
-                        text = "• Độ rung xe: ${safetyState.vibrationLevel.labelVn}\n" +
+                        text = "• Cơ chế chống báo giả 4 tầng: Chỉ kích hoạt khi chạy ≥ 12 km/h, va chạm ≥ ${if (safetyState.isOffRoadMode) "8.0G" else "6.5G"} + dừng bất động 5 giây\n" +
+                            "• Độ rung xe: ${safetyState.vibrationLevel.labelVn} | Tốc độ đỉnh 12s: ${safetyState.recentPeakSpeedKmh.roundToInt()} km/h\n" +
                             "• Con quay Gyroscope: ${String.format("%.2f", safetyState.gyroMagnitudeRadPerSec)} rad/s\n" +
                             "• Gia tốc chấn động: ${String.format("%.2f", safetyState.accelGForce)} G  |  Góc nghiêng: ${safetyState.tiltAngleDegrees.roundToInt()}°\n" +
-                            "• Tương tác chạm gần nhất: ${safetyState.secondsSinceLastUserTouch} giây trước",
-                        fontSize = 13.sp,
+                            "• Tương tác chạm gần nhất: ${safetyState.secondsSinceLastUserTouch} giây trước$verificationNote",
+                        fontSize = 12.sp,
                         color = Color(0xFFCBD5E1)
                     )
 
@@ -168,15 +174,15 @@ fun SafetyAndModulesScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Chế độ đường Off-road / Đá xóc mạnh", color = Color.White, fontSize = 13.sp)
+                            Text("Chế độ đường Off-road / Đá xóc mạnh (8.0G)", color = Color.White, fontSize = 13.sp)
                             Text(
-                                "Giảm nhạy ổ gà để tránh báo nhầm trên đường địa hình xấu",
+                                "Tăng ngưỡng chịu xóc lên 8.0G để tránh báo nhầm khi chạy địa hình gồ ghề",
                                 color = Color(0xFF94A3B8),
                                 fontSize = 11.sp
                             )
                         }
                         Switch(
-                            checked = offRoadMode,
+                            checked = safetyState.isOffRoadMode,
                             onCheckedChange = {
                                 offRoadMode = it
                                 onToggleOffRoadTolerance(it)

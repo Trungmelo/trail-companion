@@ -28,10 +28,10 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Cài đặt Gradle 8.9
+      - name: Cài đặt Gradle 8.13
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.13'
 
       - name: Chạy Unit Tests (AES-256 & Phân tích cao độ/chướng ngại vật)
         run: gradle testDebugUnitTest

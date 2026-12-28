@@ -14,29 +14,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.AltRoute
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Directions
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MyLocation
-import androidx.compose.material.icons.filled.NearMe
-import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,6 +57,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.trailcompanion.vn.core.model.DynamicTrailMap
 import com.trailcompanion.vn.core.model.GeoPoint3D
+import com.trailcompanion.vn.core.model.HudWidgetId
+import com.trailcompanion.vn.core.model.MapHudConfig
 import com.trailcompanion.vn.core.model.MotionSafetyState
 import com.trailcompanion.vn.core.model.ObstacleType
 import com.trailcompanion.vn.core.model.ObstacleVisibilityMode
@@ -78,7 +75,9 @@ import com.trailcompanion.vn.map.osmdroid.OsmDroidRideMapView
 import com.trailcompanion.vn.ui.MainViewModel
 import com.trailcompanion.vn.ui.components.DynamicRouteSelectorDialog
 import com.trailcompanion.vn.ui.components.ElevationProfileCard
+import com.trailcompanion.vn.ui.components.HudWindowManagerDialog
 import com.trailcompanion.vn.ui.components.ImportMapSourceDialog
+import com.trailcompanion.vn.ui.components.MapHudFloatingCanvas
 import com.trailcompanion.vn.ui.components.RoutePlannerDialog
 import kotlin.math.roundToInt
 
@@ -89,6 +88,7 @@ fun MapRideScreen(
     rideProgress: RideProgressStats,
     safetyState: MotionSafetyState,
     healthState: SystemHealthState,
+    hudConfig: MapHudConfig,
     isImportingFromDrive: Boolean,
     isEnrichingElevation: Boolean,
     savedDynamicMaps: List<DynamicTrailMap>,
@@ -106,6 +106,14 @@ fun MapRideScreen(
     onToggleTileStyle: () -> Unit,
     onSelectObstacleVisibilityMode: (ObstacleVisibilityMode) -> Unit,
     onSelectDynamicAlertRadius: (Int) -> Unit,
+    onToggleHudEditMode: (Boolean) -> Unit,
+    onToggleHudWidgetVisible: (HudWidgetId, Boolean) -> Unit,
+    onMoveHudWidget: (HudWidgetId, Float, Float) -> Unit,
+    onScaleHudWidget: (HudWidgetId, Float) -> Unit,
+    onSetSpeedLimitKmh: (Int) -> Unit,
+    onCycleSpeedLimitPreset: () -> Unit,
+    onToggleSpeedAlertSound: (Boolean) -> Unit,
+    onResetHudDefault: () -> Unit,
     onSwitchToOsmDroid: () -> Unit,
     onMapDraggedByUser: () -> Unit,
     onMapSingleTap: (GeoPoint3D) -> Unit,
@@ -133,6 +141,7 @@ fun MapRideScreen(
     var showImportSourceDialog by remember { mutableStateOf(false) }
     var showRoutePlannerDialog by remember { mutableStateOf(false) }
     var showDynamicRouteSelectorDialog by remember { mutableStateOf(false) }
+    var showHudWindowManagerDialog by remember { mutableStateOf(false) }
     var reopenPlannerAfterMapPick by remember { mutableStateOf(false) }
     var selectedObstacleType by remember { mutableStateOf(ObstacleType.LANDSLIDE_ROCK) }
     var customObstacleNote by remember { mutableStateOf("") }
@@ -172,18 +181,39 @@ fun MapRideScreen(
             }
         }
 
-        // 2. Thanh thông tin cung đường phía trên (Mở GPX/KML/KMZ + Trạng thái Pin/Sóng/Độ rung)
+        // 2. Lớp các ô HUD di động (có thể bật/tắt, kéo vị trí, phóng to/thu nhỏ + Ô tốc độ VN)
+        MapHudFloatingCanvas(
+            hudConfig = hudConfig,
+            mapState = mapState,
+            rideProgress = rideProgress,
+            safetyState = safetyState,
+            healthState = healthState,
+            routePlannerState = routePlannerState,
+            onMoveWidget = onMoveHudWidget,
+            onScaleWidget = onScaleHudWidget,
+            onOpenRouteSelector = { showDynamicRouteSelectorDialog = true },
+            onOpenRoutePlanner = { showRoutePlannerDialog = true },
+            onToggleTileStyle = onToggleTileStyle,
+            onOpenAlertVisibilityDialog = { showAlertVisibilityDialog = true },
+            onCycleSpeedLimit = onCycleSpeedLimitPreset,
+            onOpenHudWindowManager = { showHudWindowManagerDialog = true },
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = 66.dp, bottom = 76.dp)
+        )
+
+        // 3. Thanh thông tin cung đường gọn gàng phía trên (gồm nút mở Cửa sổ Tùy biến HUD, Tìm đường, Nạp bản đồ)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
-                .padding(10.dp)
+                .padding(horizontal = 8.dp, vertical = 8.dp)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFF0F172A).copy(alpha = 0.92f), RoundedCornerShape(16.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .background(Color(0xFF0F172A).copy(alpha = 0.92f), RoundedCornerShape(14.dp))
+                    .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(
@@ -205,7 +235,7 @@ fun MapRideScreen(
                             ?: "Chưa mở bản đồ hoặc chưa lập lộ trình",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -213,39 +243,87 @@ fun MapRideScreen(
                         ObstacleVisibilityMode.SHOW_ALL -> "${mapState.obstacles.size} cảnh báo"
                         ObstacleVisibilityMode.DYNAMIC_NEARBY ->
                             "Động ≤${GeoMath.formatShortRadius(mapState.dynamicAlertRadiusMeters)} (${mapState.obstacles.size}/${mapState.totalObstacleCount})"
-                        ObstacleVisibilityMode.OFF ->
-                            "Tắt cảnh báo (${mapState.totalObstacleCount})"
+                        ObstacleVisibilityMode.OFF -> "Tắt cảnh báo"
                     }
                     Text(
                         text = track?.let {
-                            "Tổng ${GeoMath.formatDistance(it.totalDistanceMeters)} • " +
-                                "Cao nhất ${it.maxAltitudeMeters.roundToInt()}m • " +
-                                alertSummaryText
+                            "${GeoMath.formatDistance(it.totalDistanceMeters)} • " +
+                                "Đỉnh ${it.maxAltitudeMeters.roundToInt()}m • $alertSummaryText"
                         } ?: "Nạp từ Files / Google Drive hoặc bấm Tìm đường",
                         color = Color(0xFF94A3B8),
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                IconButton(onClick = { showRoutePlannerDialog = true }) {
-                    Icon(
-                        imageVector = Icons.Default.Directions,
-                        contentDescription = "Tìm địa điểm & Lập lộ trình",
-                        tint = Color(0xFF4ADE80)
-                    )
-                }
-                IconButton(onClick = { showImportSourceDialog = true }) {
-                    Icon(
-                        imageVector = Icons.Default.FolderOpen,
-                        contentDescription = "Nạp bản đồ từ Files hoặc Google Drive",
-                        tint = Color(0xFF38BDF8)
-                    )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = { showHudWindowManagerDialog = true },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = "Cửa sổ tùy biến HUD & Tốc độ",
+                            tint = if (hudConfig.isEditLayoutMode) Color(0xFF38BDF8) else Color(0xFFFACC15),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { showRoutePlannerDialog = true },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Directions,
+                            contentDescription = "Tìm địa điểm & Lập lộ trình",
+                            tint = Color(0xFF4ADE80),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { showImportSourceDialog = true },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FolderOpen,
+                            contentDescription = "Nạp bản đồ từ Files hoặc Google Drive",
+                            tint = Color(0xFF38BDF8),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
 
-            // Băng hướng dẫn nổi bật khi đang ở chế độ chấm trực tiếp điểm trên bản đồ
+            // Băng hướng dẫn khi đang chỉnh bố cục HUD trực tiếp trên bản đồ
+            if (hudConfig.isEditLayoutMode) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0369A1).copy(alpha = 0.95f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "✋ Kéo để di chuyển ô, kéo góc ↘ để chỉnh cỡ",
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onResetHudDefault) {
+                        Text("Reset", color = Color(0xFFFDE047), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                    TextButton(onClick = { onToggleHudEditMode(false) }) {
+                        Text("Xong", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+            }
+
+            // Băng hướng dẫn khi đang ở chế độ chấm trực tiếp điểm trên bản đồ
             if (routePlannerState.isPickingOnMap) {
                 Spacer(modifier = Modifier.height(6.dp))
                 val targetName = when (routePlannerState.activeTarget) {
@@ -259,8 +337,8 @@ fun MapRideScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFF0284C7), RoundedCornerShape(14.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .background(Color(0xFF0284C7), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
@@ -280,227 +358,132 @@ fun MapRideScreen(
                     }
                 }
             }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // Hàng chip trạng thái nhanh: Chọn tuyến KMZ + Tìm đường + Lớp bản đồ + Cảnh báo + Pin & Sóng
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                mapState.activeDynamicMap?.let { dynMap ->
-                    val multiRoute = dynMap.routes.size > 1
-                    AssistChip(
-                        onClick = { showDynamicRouteSelectorDialog = true },
-                        label = {
-                            Text(
-                                text = if (multiRoute) {
-                                    "Chọn tuyến (${mapState.selectedRouteIndex + 1}/${dynMap.routes.size})"
-                                } else {
-                                    "Tùy chọn tuyến"
-                                },
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.AltRoute,
-                                contentDescription = "Chọn route con trong bản đồ động",
-                                tint = Color(0xFFD8B4FE)
-                            )
-                        },
-                        colors = AssistChipDefaults.assistChipColors(
-                            containerColor = Color(0xFF581C87).copy(alpha = 0.94f)
-                        )
-                    )
-                }
-                val plannedCount = routePlannerState.allOrderedStops.size
-                AssistChip(
-                    onClick = { showRoutePlannerDialog = true },
-                    label = {
-                        Text(
-                            text = if (plannedCount > 0) "Lộ trình ($plannedCount điểm)" else "Tìm đường",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Default.Directions,
-                            contentDescription = "Tìm địa điểm & Lập lộ trình",
-                            tint = Color(0xFF4ADE80)
-                        )
-                    },
-                    colors = AssistChipDefaults.assistChipColors(
-                        containerColor = Color(0xFF14532D).copy(alpha = 0.92f)
-                    )
-                )
-
-                AssistChip(
-                    onClick = onToggleTileStyle,
-                    label = {
-                        Text(
-                            text = mapState.tileStyle.labelVn,
-                            fontSize = 11.sp,
-                            color = Color.White
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Default.Layers,
-                            contentDescription = null,
-                            tint = Color(0xFF38BDF8)
-                        )
-                    },
-                    colors = AssistChipDefaults.assistChipColors(
-                        containerColor = Color(0xFF1E293B).copy(alpha = 0.92f)
-                    )
-                )
-
-                val alertChipLabel = when (mapState.obstacleVisibilityMode) {
-                    ObstacleVisibilityMode.DYNAMIC_NEARBY ->
-                        "Cảnh báo: Động ≤${GeoMath.formatShortRadius(mapState.dynamicAlertRadiusMeters)} (${mapState.obstacles.size}/${mapState.totalObstacleCount})"
-                    ObstacleVisibilityMode.SHOW_ALL ->
-                        "Cảnh báo: Bật (${mapState.obstacles.size})"
-                    ObstacleVisibilityMode.OFF ->
-                        "Cảnh báo: Tắt"
-                }
-                val alertChipIcon = when (mapState.obstacleVisibilityMode) {
-                    ObstacleVisibilityMode.DYNAMIC_NEARBY -> Icons.Default.NearMe
-                    ObstacleVisibilityMode.SHOW_ALL -> Icons.Default.NotificationsActive
-                    ObstacleVisibilityMode.OFF -> Icons.Default.NotificationsOff
-                }
-                val alertChipTint = when (mapState.obstacleVisibilityMode) {
-                    ObstacleVisibilityMode.DYNAMIC_NEARBY -> Color(0xFF38BDF8)
-                    ObstacleVisibilityMode.SHOW_ALL -> Color(0xFFFB923C)
-                    ObstacleVisibilityMode.OFF -> Color(0xFF94A3B8)
-                }
-                val alertChipBg = when (mapState.obstacleVisibilityMode) {
-                    ObstacleVisibilityMode.DYNAMIC_NEARBY -> Color(0xFF0C4A6E).copy(alpha = 0.94f)
-                    ObstacleVisibilityMode.SHOW_ALL -> Color(0xFF7C2D12).copy(alpha = 0.94f)
-                    ObstacleVisibilityMode.OFF -> Color(0xFF1E293B).copy(alpha = 0.92f)
-                }
-
-                AssistChip(
-                    onClick = { showAlertVisibilityDialog = true },
-                    label = {
-                        Text(
-                            text = alertChipLabel,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = alertChipIcon,
-                            contentDescription = "Chế độ cảnh báo trên đường",
-                            tint = alertChipTint
-                        )
-                    },
-                    colors = AssistChipDefaults.assistChipColors(
-                        containerColor = alertChipBg
-                    )
-                )
-
-                AssistChip(
-                    onClick = {},
-                    label = {
-                        Text(
-                            text = "${safetyState.vibrationLevel.labelVn} • Pin ${healthState.batteryPercent}% • Sóng ${healthState.cellularSignalLevel}/4",
-                            fontSize = 11.sp,
-                            color = Color(0xFFFDE047),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    colors = AssistChipDefaults.assistChipColors(
-                        containerColor = Color(0xFF1E293B).copy(alpha = 0.92f)
-                    )
-                )
-            }
         }
 
-        // 2b. Cụm nút Zoom In (+) / Zoom Out (-) bên trái (kết hợp zoom 2 ngón bằng tay)
+        // 4. Cụm nút Zoom In (+) / Zoom Out (-) gọn nhẹ bên trái
         Surface(
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = 12.dp, bottom = 90.dp),
-            shape = RoundedCornerShape(14.dp),
-            color = Color(0xFF0F172A).copy(alpha = 0.92f),
-            shadowElevation = 6.dp
+                .padding(start = 10.dp, bottom = 72.dp),
+            shape = RoundedCornerShape(12.dp),
+            color = Color(0xFF0F172A).copy(alpha = 0.90f),
+            border = BorderStroke(1.dp, Color(0xFF334155)),
+            shadowElevation = 4.dp
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                IconButton(onClick = onZoomIn) {
+                IconButton(
+                    onClick = onZoomIn,
+                    modifier = Modifier.size(36.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Add,
                         contentDescription = "Phóng to bản đồ",
-                        tint = Color.White
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
                 HorizontalDivider(
-                    modifier = Modifier.width(30.dp),
+                    modifier = Modifier.width(24.dp),
                     color = Color(0xFF334155)
                 )
-                IconButton(onClick = onZoomOut) {
+                IconButton(
+                    onClick = onZoomOut,
+                    modifier = Modifier.size(36.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Remove,
                         contentDescription = "Thu nhỏ bản đồ",
-                        tint = Color.White
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
         }
 
-        // 3. Cụm nút nổi bên phải: SOS Khẩn cấp, Báo chướng ngại vật, Về tâm GPS
+        // 5. Cụm nút nổi gọn gàng bên phải: SOS nhỏ gọn + Báo chướng ngại vật + Về tâm GPS
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 12.dp, bottom = 90.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            horizontalAlignment = Alignment.End
+                .padding(end = 10.dp, bottom = 72.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            SmallFloatingActionButton(
-                onClick = onTriggerImmediateSos,
-                containerColor = Color(0xFFDC2626),
-                contentColor = Color.White
+            // Nút SOS thu nhỏ gọn gàng (tránh chiếm diện tích và bấm nhầm)
+            Surface(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clickable(onClick = onTriggerImmediateSos),
+                shape = CircleShape,
+                color = Color(0xFFDC2626),
+                border = BorderStroke(1.2.dp, Color.White.copy(alpha = 0.75f)),
+                shadowElevation = 4.dp
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Icon(Icons.Default.Call, contentDescription = "Gọi SOS")
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("SOS", fontWeight = FontWeight.ExtraBold)
+                    Icon(
+                        imageVector = Icons.Default.Call,
+                        contentDescription = "Gọi SOS khẩn cấp",
+                        tint = Color.White,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "SOS",
+                        color = Color.White,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Black,
+                        lineHeight = 9.sp
+                    )
                 }
             }
 
-            FloatingActionButton(
+            SmallFloatingActionButton(
                 onClick = { showReportObstacleDialog = true },
                 containerColor = Color(0xFFF97316),
-                contentColor = Color.White
+                contentColor = Color.White,
+                modifier = Modifier.size(42.dp)
             ) {
-                Icon(Icons.Default.Warning, contentDescription = "Báo chướng ngại vật")
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = "Báo chướng ngại vật",
+                    modifier = Modifier.size(20.dp)
+                )
             }
 
-            FloatingActionButton(
+            SmallFloatingActionButton(
                 onClick = onRecenterLocation,
                 containerColor = Color(0xFF0284C7),
-                contentColor = Color.White
+                contentColor = Color.White,
+                modifier = Modifier.size(42.dp)
             ) {
-                Icon(Icons.Default.MyLocation, contentDescription = "Về vị trí của tôi")
+                Icon(
+                    imageVector = Icons.Default.MyLocation,
+                    contentDescription = "Về vị trí của tôi",
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
 
-        // 4. Bảng tiến độ quãng đường + biểu đồ phân màu cao độ đơn giản ở cạnh dưới
+        // 6. Thanh bar thông báo khoảng cách / vị trí / độ cao / tốc độ có thể kéo lên vuốt xuống
         ElevationProfileCard(
             track = mapState.activeTrack,
             progress = rideProgress,
             modifier = Modifier.align(Alignment.BottomCenter)
+        )
+    }
+
+    if (showHudWindowManagerDialog) {
+        HudWindowManagerDialog(
+            hudConfig = hudConfig,
+            onDismiss = { showHudWindowManagerDialog = false },
+            onToggleEditLayoutMode = onToggleHudEditMode,
+            onToggleWidgetVisible = onToggleHudWidgetVisible,
+            onScaleWidget = onScaleHudWidget,
+            onSetSpeedLimitKmh = onSetSpeedLimitKmh,
+            onToggleSpeedAlertSound = onToggleSpeedAlertSound,
+            onResetDefault = onResetHudDefault
         )
     }
 

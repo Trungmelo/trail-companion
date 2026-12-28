@@ -274,4 +274,69 @@ class CoreLogicUnitTest {
         assertEquals(2, restored.routes.first().segments.size)
         assertEquals(2, restored.ignoredPolygonCount)
     }
+
+    @Test
+    fun gyroCrashDetector_4StageFilter_blocksFalsePositivesAndDetectsRealRideImpact() {
+        // 1. Đứng yên ở nhà / đặt máy xuống bàn (tốc độ GPS < 12 km/h) -> KHÔNG báo giả
+        val stationaryDrop = com.trailcompanion.vn.safety.GyroCrashDetector.evaluateImpactCandidate(
+            gForce = 8.0f,
+            consecutiveHighGSamples = 3,
+            hasRecentGyroTumble = true,
+            msSinceUserTouch = 10_000L,
+            recentPeakSpeedKmh = 2f,
+            hasFreshGps = true
+        )
+        assertEquals(false, stationaryDrop)
+
+        // 2. Vừa chạm màn hình (< 5 giây) -> KHÔNG báo giả
+        val whileTouching = com.trailcompanion.vn.safety.GyroCrashDetector.evaluateImpactCandidate(
+            gForce = 8.0f,
+            consecutiveHighGSamples = 3,
+            hasRecentGyroTumble = true,
+            msSinceUserTouch = 2_000L,
+            recentPeakSpeedKmh = 45f,
+            hasFreshGps = true
+        )
+        assertEquals(false, whileTouching)
+
+        // 3. Nhiễu cảm biến 1 mẫu duy nhất (1 frame) -> KHÔNG báo giả
+        val singleFrameSpike = com.trailcompanion.vn.safety.GyroCrashDetector.evaluateImpactCandidate(
+            gForce = 7.5f,
+            consecutiveHighGSamples = 1,
+            hasRecentGyroTumble = true,
+            msSinceUserTouch = 10_000L,
+            recentPeakSpeedKmh = 45f,
+            hasFreshGps = true
+        )
+        assertEquals(false, singleFrameSpike)
+
+        // 4. Sụp ổ gà nhẹ (4.5G < 6.5G) -> KHÔNG báo giả
+        val mildPothole = com.trailcompanion.vn.safety.GyroCrashDetector.evaluateImpactCandidate(
+            gForce = 4.5f,
+            consecutiveHighGSamples = 2,
+            hasRecentGyroTumble = true,
+            msSinceUserTouch = 10_000L,
+            recentPeakSpeedKmh = 40f,
+            hasFreshGps = true
+        )
+        assertEquals(false, mildPothole)
+
+        // 5. Té xe thật khi đang chạy 42 km/h (7.2G >= 6.5G, 2 mẫu liên tiếp, có xoay Gyro, không chạm máy) -> ĐÚNG
+        val realCrash = com.trailcompanion.vn.safety.GyroCrashDetector.evaluateImpactCandidate(
+            gForce = 7.2f,
+            consecutiveHighGSamples = 2,
+            hasRecentGyroTumble = true,
+            msSinceUserTouch = 8_000L,
+            recentPeakSpeedKmh = 42f,
+            hasFreshGps = true
+        )
+        assertEquals(true, realCrash)
+
+        // 6. Kiểm tra cấu hình HUD mặc định chứa đủ tất cả các ô widget
+        val hud = com.trailcompanion.vn.core.model.MapHudConfig()
+        com.trailcompanion.vn.core.model.HudWidgetId.entries.forEach { id ->
+            val layout = hud.layoutOf(id)
+            assertTrue(layout.scale in com.trailcompanion.vn.core.model.MapHudConfig.MIN_SCALE..com.trailcompanion.vn.core.model.MapHudConfig.MAX_SCALE)
+        }
+    }
 }

@@ -11,6 +11,8 @@ import com.trailcompanion.vn.core.model.CapturedPhotoRecord
 import com.trailcompanion.vn.core.model.ContactBuddy
 import com.trailcompanion.vn.core.model.DynamicTrailMap
 import com.trailcompanion.vn.core.model.GeoPoint3D
+import com.trailcompanion.vn.core.model.HudWidgetId
+import com.trailcompanion.vn.core.model.MapHudConfig
 import com.trailcompanion.vn.core.model.MotionSafetyState
 import com.trailcompanion.vn.core.model.ObstacleAlert
 import com.trailcompanion.vn.core.model.ObstacleSource
@@ -23,6 +25,7 @@ import com.trailcompanion.vn.core.model.RoutePlannerState
 import com.trailcompanion.vn.core.model.RouteStop
 import com.trailcompanion.vn.core.model.SystemHealthState
 import com.trailcompanion.vn.core.model.TrailTrack
+import com.trailcompanion.vn.core.model.VnMotoSpeedPreset
 import com.trailcompanion.vn.core.storage.LocalStoreDatabase
 import com.trailcompanion.vn.core.util.GeoMath
 import com.trailcompanion.vn.location.RideLocationTracker
@@ -52,6 +55,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -59,6 +64,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val localDb = LocalStoreDatabase(appContext)
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val hudJson = Json { ignoreUnknownKeys = true }
 
     val locationTracker = RideLocationTracker(appContext)
     val groupSyncManager = MqttGroupSyncManager(localDb, viewModelScope)
@@ -90,6 +96,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _routeSelectorPromptToken = MutableStateFlow(0)
     val routeSelectorPromptToken: StateFlow<Int> = _routeSelectorPromptToken.asStateFlow()
+
+    private val _hudConfig = MutableStateFlow(loadSavedHudConfig())
+    val hudConfig: StateFlow<MapHudConfig> = _hudConfig.asStateFlow()
 
     private val _activeTrack = MutableStateFlow<TrailTrack?>(null)
     val activeTrack: StateFlow<TrailTrack?> = _activeTrack.asStateFlow()
@@ -267,10 +276,102 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun loadSavedHudConfig(): MapHudConfig {
+        val raw = prefs.getString(KEY_HUD_CONFIG_JSON, null) ?: return MapHudConfig()
+        return runCatching {
+            val decoded = hudJson.decodeFromString<MapHudConfig>(raw)
+            // Đảm bảo mọi HudWidgetId mới đều có giá trị mặc định nếu nâng cấp phiên bản
+            val mergedWidgets = MapHudConfig.defaultWidgets().toMutableMap()
+            mergedWidgets.putAll(decoded.widgets)
+            decoded.copy(
+                widgets = mergedWidgets,
+                isEditLayoutMode = false,
+                speedLimitKmh = decoded.speedLimitKmh.coerceIn(30, 120)
+            )
+        }.getOrDefault(MapHudConfig())
+    }
+
+    private fun persistHudConfig(config: MapHudConfig) {
+        val storable = config.copy(isEditLayoutMode = false)
+        runCatching {
+            prefs.edit().putString(KEY_HUD_CONFIG_JSON, hudJson.encodeToString(storable)).apply()
+        }
+    }
+
+    fun setHudWidgetVisible(id: HudWidgetId, visible: Boolean) {
+        _hudConfig.update { current ->
+            val updated = current.widgets.toMutableMap()
+            val curLayout = current.layoutOf(id)
+            updated[id.name] = curLayout.copy(visible = visible)
+            current.copy(widgets = updated).also(::persistHudConfig)
+        }
+    }
+
+    fun moveHudWidget(id: HudWidgetId, offsetXFraction: Float, offsetYFraction: Float) {
+        _hudConfig.update { current ->
+            val updated = current.widgets.toMutableMap()
+            val curLayout = current.layoutOf(id)
+            updated[id.name] = curLayout.copy(
+                offsetXFraction = offsetXFraction.coerceIn(0f, 0.82f),
+                offsetYFraction = offsetYFraction.coerceIn(0f, 0.78f)
+            )
+            current.copy(widgets = updated).also(::persistHudConfig)
+        }
+    }
+
+    fun scaleHudWidget(id: HudWidgetId, scale: Float) {
+        _hudConfig.update { current ->
+            val updated = current.widgets.toMutableMap()
+            val curLayout = current.layoutOf(id)
+            updated[id.name] = curLayout.copy(
+                scale = scale.coerceIn(MapHudConfig.MIN_SCALE, MapHudConfig.MAX_SCALE)
+            )
+            current.copy(widgets = updated).also(::persistHudConfig)
+        }
+    }
+
+    fun setHudEditLayoutMode(enabled: Boolean) {
+        _hudConfig.update { it.copy(isEditLayoutMode = enabled) }
+    }
+
+    fun setSpeedLimitKmh(limitKmh: Int) {
+        val clamped = limitKmh.coerceIn(30, 120)
+        _hudConfig.update { current ->
+            current.copy(speedLimitKmh = clamped).also(::persistHudConfig)
+        }
+        showMessage("Giới hạn báo động tốc độ: $clamped km/h")
+    }
+
+    fun cycleVnSpeedLimitPreset() {
+        val presets = VnMotoSpeedPreset.entries.map { it.speedKmh }
+        val current = _hudConfig.value.speedLimitKmh
+        val next = presets.firstOrNull { it > current } ?: presets.first()
+        setSpeedLimitKmh(next)
+    }
+
+    fun setSpeedAlertSoundEnabled(enabled: Boolean) {
+        _hudConfig.update { current ->
+            current.copy(speedAlertSoundEnabled = enabled).also(::persistHudConfig)
+        }
+    }
+
+    fun resetHudConfigToDefault() {
+        val reset = MapHudConfig(
+            widgets = MapHudConfig.defaultWidgets(),
+            isEditLayoutMode = false,
+            speedLimitKmh = 60,
+            speedAlertSoundEnabled = true
+        )
+        _hudConfig.value = reset
+        persistHudConfig(reset)
+        showMessage("Đã đặt lại bố cục HUD & tốc độ về mặc định!")
+    }
+
     private fun observeGpsUpdates() {
         viewModelScope.launch {
             locationTracker.latestReading.collect { reading ->
                 if (reading != null) {
+                    crashDetector.updateCurrentSpeedKmh(reading.speedKmh)
                     groupSyncManager.publishMyLocation(
                         point = reading.point,
                         speedKmh = reading.speedKmh,
@@ -1037,6 +1138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREFS_NAME = "trail_companion_prefs"
         private const val KEY_OBSTACLE_MODE = "obstacle_visibility_mode"
         private const val KEY_DYNAMIC_RADIUS_METERS = "dynamic_alert_radius_meters"
+        private const val KEY_HUD_CONFIG_JSON = "map_hud_config_json"
         const val DEFAULT_DYNAMIC_RADIUS_METERS = 1_000
         val ALLOWED_DYNAMIC_RADII_METERS = listOf(300, 500, 1_000, 2_000)
     }

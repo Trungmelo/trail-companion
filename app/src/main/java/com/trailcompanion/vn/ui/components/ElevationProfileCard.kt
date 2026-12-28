@@ -1,7 +1,15 @@
 package com.trailcompanion.vn.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,18 +22,30 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.trailcompanion.vn.core.model.ElevationBand
@@ -36,10 +56,9 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Thẻ hiển thị cao độ & tiến độ lộ trình theo phương án ĐƠN GIẢN - DỄ NHÌN NHANH:
- * - Chú thích 4 bậc màu cao độ khớp với vạch đường trên bản đồ osmdroid.
- * - Biểu đồ mặt cắt cao độ tối giản có chấm xanh chỉ vị trí hiện tại trên đèo.
- * - 4 chỉ số lớn: Cao độ hiện tại, Quãng đường còn lại, Dự kiến thời gian (ETA) và Cảnh báo chướng ngại vật sắp tới.
+ * Thẻ hiển thị cao độ & tiến độ lộ trình có thể KÉO LÊN / VUỐT XUỐNG (collapsible bottom bar):
+ * - Vuốt xuống hoặc chạm thanh kéo để thu gọn thành 1 dòng gọn gàng, trả tối đa không gian bản đồ.
+ * - Vuốt lên hoặc chạm để mở đầy đủ: 4 chỉ số lớn, biểu đồ lát cắt cao độ & chú thích 4 bậc màu.
  */
 @Composable
 fun ElevationProfileCard(
@@ -47,113 +66,182 @@ fun ElevationProfileCard(
     progress: RideProgressStats,
     modifier: Modifier = Modifier
 ) {
+    var isExpanded by rememberSaveable { mutableStateOf(true) }
+    var dragAccumulator by remember { mutableFloatStateOf(0f) }
+
     Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize()
+            .pointerInput(Unit) {
+                detectVerticalDragGestures(
+                    onDragStart = { dragAccumulator = 0f },
+                    onVerticalDrag = { _, dragAmount ->
+                        dragAccumulator += dragAmount
+                        if (dragAccumulator > 28f && isExpanded) {
+                            isExpanded = false
+                            dragAccumulator = 0f
+                        } else if (dragAccumulator < -28f && !isExpanded) {
+                            isExpanded = true
+                            dragAccumulator = 0f
+                        }
+                    },
+                    onDragEnd = { dragAccumulator = 0f },
+                    onDragCancel = { dragAccumulator = 0f }
+                )
+            },
+        shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
         colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A).copy(alpha = 0.95f))
     ) {
-        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-            // 1. Băng cảnh báo chướng ngại vật phía trước (nếu có trong bán kính 2.5km)
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+            // Thanh kéo (Drag Handle) + Tóm tắt 1 dòng khi đang thu gọn
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { isExpanded = !isExpanded }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (!isExpanded) {
+                    val remainText = if (track != null) GeoMath.formatDistance(progress.remainingDistanceMeters) else "--"
+                    val etaText = if (track != null) "${progress.estimatedMinutesRemaining}p" else "--"
+                    Text(
+                        text = "${progress.currentSpeedKmh.roundToInt()} km/h • ${progress.currentAltitudeMeters.roundToInt()}m • Còn $remainText ($etaText)",
+                        color = Color(0xFFE2E8F0),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
+                    Box(
+                        modifier = Modifier
+                            .width(42.dp)
+                            .height(4.dp)
+                            .background(Color(0xFF475569), RoundedCornerShape(50))
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+
+                Icon(
+                    imageVector = if (isExpanded) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+                    contentDescription = if (isExpanded) "Vuốt xuống để thu gọn" else "Vuốt lên để mở rộng",
+                    tint = Color(0xFF94A3B8),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            // Băng cảnh báo phía trước (hiển thị cả khi thu gọn nếu có cảnh báo gần)
             val upcoming = progress.nearestUpcomingObstacle
             val upcomingDist = progress.distanceToUpcomingObstacleMeters
             if (upcoming != null && upcomingDist != null) {
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color(0xFF7C2D12), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "⚠ Cách ${GeoMath.formatDistance(upcomingDist)}: ${upcoming.title}",
                         color = Color(0xFFFDE047),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
             } else if (progress.isOffRoute) {
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color(0xFF991B1B), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
                     Text(
                         text = "⚠ Bạn đang lệch khỏi lộ trình ${progress.offRouteDistanceMeters.roundToInt()} m!",
                         color = Color.White,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
             }
 
-            // 2. Bốn ô thông số hành trình lớn (Yêu cầu 3)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+            AnimatedVisibility(
+                visible = isExpanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
             ) {
-                StatItem(
-                    label = "Tốc độ",
-                    value = "${progress.currentSpeedKmh.roundToInt()} km/h",
-                    valueColor = Color(0xFF38BDF8)
-                )
-                StatItem(
-                    label = "Cao độ",
-                    value = "${progress.currentAltitudeMeters.roundToInt()} m",
-                    valueColor = Color(0xFFFACC15)
-                )
-                StatItem(
-                    label = "Còn lại",
-                    value = if (track != null) GeoMath.formatDistance(progress.remainingDistanceMeters) else "--",
-                    valueColor = Color(0xFF4ADE80)
-                )
-                StatItem(
-                    label = "Dự kiến",
-                    value = if (track != null) "${progress.estimatedMinutesRemaining} phút" else "--",
-                    valueColor = Color(0xFFF8FAFC)
-                )
-            }
+                Column(modifier = Modifier.padding(top = 6.dp, bottom = 4.dp)) {
+                    // Bốn ô thông số hành trình lớn
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        StatItem(
+                            label = "Tốc độ",
+                            value = "${progress.currentSpeedKmh.roundToInt()} km/h",
+                            valueColor = Color(0xFF38BDF8)
+                        )
+                        StatItem(
+                            label = "Cao độ",
+                            value = "${progress.currentAltitudeMeters.roundToInt()} m",
+                            valueColor = Color(0xFFFACC15)
+                        )
+                        StatItem(
+                            label = "Còn lại",
+                            value = if (track != null) GeoMath.formatDistance(progress.remainingDistanceMeters) else "--",
+                            valueColor = Color(0xFF4ADE80)
+                        )
+                        StatItem(
+                            label = "Dự kiến",
+                            value = if (track != null) "${progress.estimatedMinutesRemaining} phút" else "--",
+                            valueColor = Color(0xFFF8FAFC)
+                        )
+                    }
 
-            if (track != null && track.points.size >= 2) {
-                Spacer(modifier = Modifier.height(10.dp))
+                    if (track != null && track.points.size >= 2) {
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                // 3. Biểu đồ lát cắt cao độ đơn giản
-                val ratio = if (track.totalDistanceMeters > 1.0) {
-                    (progress.traveledDistanceMeters / track.totalDistanceMeters).toFloat().coerceIn(0f, 1f)
-                } else {
-                    0f
-                }
+                        val ratio = if (track.totalDistanceMeters > 1.0) {
+                            (progress.traveledDistanceMeters / track.totalDistanceMeters).toFloat().coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
 
-                SimpleElevationSparkline(
-                    track = track,
-                    progressRatio = ratio,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                )
+                        SimpleElevationSparkline(
+                            track = track,
+                            progressRatio = ratio,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(44.dp)
+                        )
 
-                Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(5.dp))
 
-                // 4. Chú thích 4 bậc màu cao độ đơn giản
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    ElevationBand.entries.forEach { band ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(9.dp)
-                                    .background(Color(band.colorArgb), CircleShape)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = band.rangeText,
-                                fontSize = 10.sp,
-                                color = Color(0xFFCBD5E1)
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            ElevationBand.entries.forEach { band ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(Color(band.colorArgb), CircleShape)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = band.rangeText,
+                                        fontSize = 10.sp,
+                                        color = Color(0xFFCBD5E1)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -172,7 +260,7 @@ private fun StatItem(label: String, value: String, valueColor: Color) {
         )
         Text(
             text = value,
-            fontSize = 16.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.ExtraBold,
             color = valueColor
         )
@@ -223,7 +311,6 @@ private fun SimpleElevationSparkline(
         fillPath.close()
         drawPath(path = fillPath, color = Color(0xFF38BDF8).copy(alpha = 0.14f))
 
-        // Chấm vị trí hiện tại của người lái trên lát cắt cao độ
         val targetIdx = (progressRatio * (pts.size - 1)).roundToInt().coerceIn(0, pts.size - 1)
         val dotX = progressRatio * w
         val dotNormY = ((pts[targetIdx].altitudeMeters - minAlt) / altSpan).toFloat().coerceIn(0f, 1f)

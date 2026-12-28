@@ -266,9 +266,13 @@ enum class VibrationLevel(val labelVn: String) {
 
 data class MotionSafetyState(
     val isMonitoringEnabled: Boolean = true,
+    val isOffRoadMode: Boolean = false,
     val gyroMagnitudeRadPerSec: Float = 0f,
     val accelGForce: Float = 1.0f,
     val tiltAngleDegrees: Float = 0f,
+    val currentSpeedKmh: Float = 0f,
+    val recentPeakSpeedKmh: Float = 0f,
+    val isVerifyingImpactStillness: Boolean = false,
     val vibrationLevel: VibrationLevel = VibrationLevel.STATIONARY,
     val secondsSinceLastUserTouch: Long = 0L,
     val sosCountdownSeconds: Int? = null, // Khác null nghĩa là đang đếm ngược gọi cấp cứu
@@ -339,4 +343,111 @@ data class RoutePlannerState(
             addAll(intermediates)
             destination?.let { add(it) }
         }
+}
+
+/**
+ * Danh sách các ô điều khiển / hiển thị (HUD Widgets) trên bản đồ có thể bật/tắt, kéo vị trí & tăng giảm kích thước.
+ */
+enum class HudWidgetId(val titleVn: String, val subtitleVn: String) {
+    SPEEDOMETER(
+        titleVn = "Ô Tốc độ & Báo động tốc độ VN",
+        subtitleVn = "Đồng hồ km/h lớn có thể kéo phóng to/thu nhỏ, cảnh báo vượt giới hạn xe máy tại Việt Nam"
+    ),
+    ROUTE_SELECTOR(
+        titleVn = "Chọn tuyến (Dynamic Map)",
+        subtitleVn = "Chuyển nhanh giữa các tuyến con đã tách từ file KMZ/KML/GPX"
+    ),
+    ROUTE_PLANNER(
+        titleVn = "Tìm đường / Lập lộ trình",
+        subtitleVn = "Tìm địa điểm, chọn Điểm đầu – Điểm giữa – Điểm cuối"
+    ),
+    TILE_STYLE(
+        titleVn = "Lớp bản đồ (Đường phố / Topo)",
+        subtitleVn = "Chuyển nhanh giữa bản đồ đường phố và bản đồ địa hình đường đồng mức"
+    ),
+    ROAD_ALERTS(
+        titleVn = "Cảnh báo trên đường",
+        subtitleVn = "Chuyển nhanh chế độ Động (tới gần mới hiện) / Hiện hết / Tắt"
+    ),
+    SYSTEM_STATUS(
+        titleVn = "Báo Pin • Sóng • Độ rung xe",
+        subtitleVn = "Hiển thị nhanh % pin, vạch sóng di động và độ rung xe"
+    )
+}
+
+/**
+ * Các mốc giới hạn tốc độ tối đa chuẩn cho xe máy tại Việt Nam (Thông tư 38/2024/TT-BGTVT).
+ */
+enum class VnMotoSpeedPreset(
+    val speedKmh: Int,
+    val shortLabelVn: String,
+    val detailVn: String
+) {
+    MOPED_OR_PASS(40, "40 km/h", "Xe gắn máy (<50cc) / Đèo gắt"),
+    URBAN_TWO_WAY(50, "50 km/h", "Khu đông dân cư — Đường 2 chiều"),
+    URBAN_DUAL_OR_RURAL_TWO_WAY(60, "60 km/h", "Dân cư đường đôi / Ngoài dân cư 2 chiều"),
+    RURAL_DUAL(70, "70 km/h", "Ngoài khu đông dân cư — Đường đôi")
+}
+
+@Serializable
+data class HudWidgetLayout(
+    val visible: Boolean = true,
+    val offsetXFraction: Float = 0.02f,
+    val offsetYFraction: Float = 0.02f,
+    val scale: Float = 1.0f
+)
+
+@Serializable
+data class MapHudConfig(
+    val widgets: Map<String, HudWidgetLayout> = defaultWidgets(),
+    val isEditLayoutMode: Boolean = false,
+    val speedLimitKmh: Int = 60,
+    val speedAlertSoundEnabled: Boolean = true
+) {
+    fun layoutOf(id: HudWidgetId): HudWidgetLayout =
+        widgets[id.name] ?: defaultWidgets().getValue(id.name)
+
+    companion object {
+        const val MIN_SCALE = 0.75f
+        const val MAX_SCALE = 1.80f
+
+        fun defaultWidgets(): Map<String, HudWidgetLayout> = mapOf(
+            HudWidgetId.ROUTE_SELECTOR.name to HudWidgetLayout(
+                visible = true,
+                offsetXFraction = 0.02f,
+                offsetYFraction = 0.01f,
+                scale = 0.95f
+            ),
+            HudWidgetId.ROUTE_PLANNER.name to HudWidgetLayout(
+                visible = true,
+                offsetXFraction = 0.44f,
+                offsetYFraction = 0.01f,
+                scale = 0.95f
+            ),
+            HudWidgetId.TILE_STYLE.name to HudWidgetLayout(
+                visible = true,
+                offsetXFraction = 0.02f,
+                offsetYFraction = 0.085f,
+                scale = 0.95f
+            ),
+            HudWidgetId.ROAD_ALERTS.name to HudWidgetLayout(
+                visible = true,
+                offsetXFraction = 0.44f,
+                offsetYFraction = 0.085f,
+                scale = 0.95f
+            ),
+            HudWidgetId.SPEEDOMETER.name to HudWidgetLayout(
+                visible = true,
+                offsetXFraction = 0.02f,
+                offsetYFraction = 0.17f,
+                scale = 1.0f
+            ),
+            HudWidgetId.SYSTEM_STATUS.name to HudWidgetLayout(
+                visible = true,
+                offsetXFraction = 0.36f,
+                offsetYFraction = 0.17f,
+                scale = 0.90f
+            )
+        )
+    }
 }

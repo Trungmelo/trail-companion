@@ -65,6 +65,7 @@ class MainActivity : ComponentActivity() {
                 val savedDynamicMaps by viewModel.savedDynamicMaps.collectAsStateWithLifecycle()
                 val routeSelectorPromptToken by viewModel.routeSelectorPromptToken.collectAsStateWithLifecycle()
                 val routePlannerState by viewModel.routePlannerState.collectAsStateWithLifecycle()
+                val hudConfig by viewModel.hudConfig.collectAsStateWithLifecycle()
                 val bannerMsg by viewModel.toastBanner.collectAsStateWithLifecycle()
 
                 var selectedTab by remember { mutableIntStateOf(0) }
@@ -157,6 +158,7 @@ class MainActivity : ComponentActivity() {
                                 rideProgress = rideProgress,
                                 safetyState = safetyState,
                                 healthState = healthState,
+                                hudConfig = hudConfig,
                                 isImportingFromDrive = isImportingFromDrive,
                                 isEnrichingElevation = isEnrichingElevation,
                                 savedDynamicMaps = savedDynamicMaps,
@@ -193,6 +195,30 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onSelectDynamicAlertRadius = { radiusMeters ->
                                     viewModel.setDynamicAlertRadiusMeters(radiusMeters)
+                                },
+                                onToggleHudEditMode = { enabled ->
+                                    viewModel.setHudEditLayoutMode(enabled)
+                                },
+                                onToggleHudWidgetVisible = { id, visible ->
+                                    viewModel.setHudWidgetVisible(id, visible)
+                                },
+                                onMoveHudWidget = { id, xFrac, yFrac ->
+                                    viewModel.moveHudWidget(id, xFrac, yFrac)
+                                },
+                                onScaleHudWidget = { id, scale ->
+                                    viewModel.scaleHudWidget(id, scale)
+                                },
+                                onSetSpeedLimitKmh = { limit ->
+                                    viewModel.setSpeedLimitKmh(limit)
+                                },
+                                onCycleSpeedLimitPreset = {
+                                    viewModel.cycleVnSpeedLimitPreset()
+                                },
+                                onToggleSpeedAlertSound = { enabled ->
+                                    viewModel.setSpeedAlertSoundEnabled(enabled)
+                                },
+                                onResetHudDefault = {
+                                    viewModel.resetHudConfigToDefault()
                                 },
                                 onSwitchToOsmDroid = {
                                     viewModel.setMapEngineKind(MapEngineKind.OSMDROID_2D)
