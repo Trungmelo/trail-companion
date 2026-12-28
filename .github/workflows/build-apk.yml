@@ -21,8 +21,12 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Cài đặt Android SDK & chấp nhận bản quyền SDK tự động
-        uses: android-actions/setup-android@v3
+      - name: Chấp nhận bản quyền & chuẩn bị Android SDK 34
+        run: |
+          SDKMANAGER=$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Cài đặt Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
