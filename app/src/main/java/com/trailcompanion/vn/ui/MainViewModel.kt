@@ -7,6 +7,7 @@ import androidx.camera.core.ImageCapture
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.trailcompanion.vn.camera.TrailCameraManager
+import com.trailcompanion.vn.core.model.AutoRerouteUiState
 import com.trailcompanion.vn.core.model.CapturedPhotoRecord
 import com.trailcompanion.vn.core.model.ContactBuddy
 import com.trailcompanion.vn.core.model.DynamicTrailMap
@@ -32,12 +33,16 @@ import com.trailcompanion.vn.core.storage.LocalStoreDatabase
 import com.trailcompanion.vn.core.util.GeoMath
 import com.trailcompanion.vn.location.RideLocationTracker
 import com.trailcompanion.vn.location.RideTrackingForegroundService
+import com.trailcompanion.vn.map.contract.DestinationArrivalDetector
+import com.trailcompanion.vn.map.contract.DynamicSpeedZoomController
 import com.trailcompanion.vn.map.contract.MapEngineKind
+import com.trailcompanion.vn.map.contract.NavigationCameraConfig
 import com.trailcompanion.vn.map.contract.OsmTileStyle
 import com.trailcompanion.vn.map.contract.RideMapRenderState
 import com.trailcompanion.vn.map.osmdroid.OfflineTileDownloader
 import com.trailcompanion.vn.obd.BleScannedDevice
 import com.trailcompanion.vn.obd.DnTuningBleObdModule
+import com.trailcompanion.vn.obd.ObdDiagnosticState
 import com.trailcompanion.vn.obd.ObdModuleContract
 import com.trailcompanion.vn.obd.ObdVehicleTelemetry
 import com.trailcompanion.vn.obd.VehicleFloatingWindowService
@@ -46,6 +51,7 @@ import com.trailcompanion.vn.obd.VehicleTelemetryHub
 import com.trailcompanion.vn.parser.GoogleDriveTrailImporter
 import com.trailcompanion.vn.parser.TrailFileParser
 import com.trailcompanion.vn.routing.AutoMotoSpeedLimitResult
+import com.trailcompanion.vn.routing.AutoReroutingService
 import com.trailcompanion.vn.routing.OfflineRoutingUnavailableException
 import com.trailcompanion.vn.routing.PlaceSearchAndRoutingService
 import com.trailcompanion.vn.routing.RoadSpeedLimitService
@@ -156,7 +162,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _recenterToken = MutableStateFlow(0)
     private val _zoomInToken = MutableStateFlow(0)
     private val _zoomOutToken = MutableStateFlow(0)
+    private val _dynamicZoomState = MutableStateFlow<Pair<Double?, Int>>(null to 0)
     private val _focusPointState = MutableStateFlow<Pair<GeoPoint3D?, Int>>(null to 0)
+
+    private val dynamicSpeedZoomController = DynamicSpeedZoomController()
+    private val destinationArrivalDetector = DestinationArrivalDetector()
+    private val _autoRerouteUiState = MutableStateFlow(AutoRerouteUiState())
+    val autoRerouteUiState: StateFlow<AutoRerouteUiState> = _autoRerouteUiState.asStateFlow()
+    private var lastAutoRerouteAttemptMs: Long = 0L
+    private var autoRerouteJob: Job? = null
+    private var uTurnJob: Job? = null
 
     private val _visibleMapBounds = MutableStateFlow<MapVisibleBounds?>(null)
     val visibleMapBounds: StateFlow<MapVisibleBounds?> = _visibleMapBounds.asStateFlow()
@@ -189,6 +204,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val safetyState: StateFlow<MotionSafetyState> = crashDetector.safetyState
     val healthState: StateFlow<SystemHealthState> = systemHealthMonitor.healthState
     val obdState: StateFlow<ObdVehicleTelemetry> = obdModule.telemetryState
+    val obdDiagnosticState: StateFlow<ObdDiagnosticState> = bleObdModule.diagnosticState
     val vehicleConfig: StateFlow<VehicleMonitorConfig> = bleObdModule.config
     val scannedBleDevices: StateFlow<List<BleScannedDevice>> = bleObdModule.scannedDevices
     val isBleScanning: StateFlow<Boolean> = bleObdModule.isScanning
@@ -227,6 +243,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val recenterToken: Int,
         val zoomInToken: Int,
         val zoomOutToken: Int,
+        val dynamicZoomTargetLevel: Double?,
+        val dynamicZoomToken: Int,
+        val uTurnTargetPoint: GeoPoint3D?,
+        val uTurnTargetLabel: String?,
         val focusPoint: GeoPoint3D?,
         val focusPointToken: Int
     )
@@ -261,13 +281,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         TripHeadingControl(active, headingLock, heading, startTok, fitTok)
     }
 
+    private data class ZoomAndUTurnSignals(
+        val zoomIn: Int,
+        val zoomOut: Int,
+        val dynamicZoomTarget: Double?,
+        val dynamicZoomToken: Int,
+        val uTurnPoint: GeoPoint3D?,
+        val uTurnLabel: String?
+    )
+
+    private val zoomAndUTurnSignals = combine(
+        _zoomInToken,
+        _zoomOutToken,
+        _dynamicZoomState,
+        _autoRerouteUiState
+    ) { zoomIn, zoomOut, (dynTarget, dynTok), rerouteUi ->
+        ZoomAndUTurnSignals(
+            zoomIn = zoomIn,
+            zoomOut = zoomOut,
+            dynamicZoomTarget = dynTarget,
+            dynamicZoomToken = dynTok,
+            uTurnPoint = rerouteUi.activeUTurnGuidance?.targetPoint,
+            uTurnLabel = rerouteUi.activeUTurnGuidance?.labelVn
+        )
+    }
+
     private val cameraControlState = combine(
         _followMyLocation,
         tripNavControlState,
         _recenterToken,
-        combine(_zoomInToken, _zoomOutToken) { zin, zout -> zin to zout },
+        zoomAndUTurnSignals,
         _focusPointState
-    ) { follow, nav, recenter, (zoomIn, zoomOut), (focusPt, focusTok) ->
+    ) { follow, nav, recenter, zoomUturn, (focusPt, focusTok) ->
         CameraControlState(
             followMyLocation = follow,
             isTripNavigationActive = nav.tripActive,
@@ -276,8 +321,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             tripStartToken = nav.tripStartTok,
             fitRouteToken = nav.fitRouteTok,
             recenterToken = recenter,
-            zoomInToken = zoomIn,
-            zoomOutToken = zoomOut,
+            zoomInToken = zoomUturn.zoomIn,
+            zoomOutToken = zoomUturn.zoomOut,
+            dynamicZoomTargetLevel = zoomUturn.dynamicZoomTarget,
+            dynamicZoomToken = zoomUturn.dynamicZoomToken,
+            uTurnTargetPoint = zoomUturn.uTurnPoint,
+            uTurnTargetLabel = zoomUturn.uTurnLabel,
             focusPoint = focusPt,
             focusPointToken = focusTok
         )
@@ -331,6 +380,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             recenterRequestToken = cam.recenterToken,
             zoomInRequestToken = cam.zoomInToken,
             zoomOutRequestToken = cam.zoomOutToken,
+            dynamicZoomTargetLevel = cam.dynamicZoomTargetLevel,
+            dynamicZoomRequestToken = cam.dynamicZoomToken,
+            uTurnTargetPoint = cam.uTurnTargetPoint,
+            uTurnTargetLabel = cam.uTurnTargetLabel,
             focusPoint = cam.focusPoint,
             focusPointToken = cam.focusPointToken
         )
@@ -694,9 +747,194 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         batteryPercent = healthState.value.batteryPercent
                     )
                     maybeRefreshAutoRoadSpeedLimit(reading.point)
+                    handleActiveNavigationGpsTick(reading.point, reading.speedKmh)
                 }
             }
         }
+    }
+
+    /**
+     * Xử lý toàn bộ logic điều hướng theo thời gian thực trên mỗi mẫu GPS khi đang bật Trip Navigation:
+     * 1. Tự động kết thúc (Auto-Stop) khi đã đến Điểm cuối (Destination).
+     * 2. Tự động zoom theo tốc độ (Dynamic Speed-based Zoom có vùng đệm 40–50 km/h).
+     * 3. Tự động xóa ghim Quay đầu khi đã đi qua điểm quay đầu.
+     * 4. Tự động tìm lại tuyến mới (Auto-Rerouting) khi đi lệch tuyến > 40m.
+     */
+    private fun handleActiveNavigationGpsTick(currentPoint: GeoPoint3D, speedKmh: Float) {
+        if (!_isTripNavigationActive.value) return
+        val nowMs = System.currentTimeMillis()
+        val track = _activeTrack.value
+
+        // 1. Tự động kết thúc điều hướng khi đã tới Điểm cuối (Destination)
+        if (track != null && track.points.size >= 2) {
+            val remainingDist = _rideProgress.value.remainingDistanceMeters
+            if (destinationArrivalDetector.update(currentPoint, remainingDist)) {
+                stopTripNavigation(arrivedAtDestination = true)
+                return
+            }
+        }
+
+        // 2. Tự động zoom theo tốc độ khi đang bám theo vị trí (auto-follow)
+        if (_followMyLocation.value) {
+            val newZoom = dynamicSpeedZoomController.onSpeedSample(speedKmh, nowMs)
+            if (newZoom != null) {
+                _dynamicZoomState.update { (_, tok) -> newZoom to (tok + 1) }
+            }
+        }
+
+        // 3. Nếu đang dẫn tới điểm Quay đầu (U-turn) và đã đến sát điểm đó (<= 25m) thì chuyển sang theo tuyến mới
+        _autoRerouteUiState.value.activeUTurnGuidance?.let { uTurn ->
+            if (GeoMath.distanceMeters(currentPoint, uTurn.targetPoint) <= 25.0) {
+                _autoRerouteUiState.update { it.copy(activeUTurnGuidance = null) }
+                showMessage("Đã đến điểm quay đầu — tiếp tục dẫn đường theo tuyến mới!")
+            }
+        }
+
+        // 4. Tự động tìm lại tuyến (Auto-Rerouting) khi đi lệch tuyến > 40m
+        if (track != null && !track.isStraightLineFallback && track.points.size >= 2) {
+            maybeTriggerAutoRerouteIfOffRoute(currentPoint, track, nowMs)
+        }
+    }
+
+    private fun computeMinDistanceToTrackMeters(point: GeoPoint3D, track: TrailTrack): Double {
+        val pts = track.points
+        if (pts.isEmpty()) return 0.0
+        if (pts.size == 1) return GeoMath.distanceMeters(point, pts[0])
+        var minDist = Double.MAX_VALUE
+        for (i in 1 until pts.size) {
+            val segDist = GeoMath.distancePointToSegmentMeters(point, pts[i - 1], pts[i])
+            if (segDist < minDist) minDist = segDist
+        }
+        return minDist
+    }
+
+    private fun maybeTriggerAutoRerouteIfOffRoute(
+        currentPoint: GeoPoint3D,
+        track: TrailTrack,
+        nowMs: Long
+    ) {
+        if (!healthState.value.hasNetworkConnection) return
+        if (autoRerouteJob?.isActive == true || uTurnJob?.isActive == true) return
+        if (nowMs - lastAutoRerouteAttemptMs < NavigationCameraConfig.AUTO_REROUTE_COOLDOWN_MS) return
+
+        val offRouteMeters = computeMinDistanceToTrackMeters(currentPoint, track)
+        if (offRouteMeters <= NavigationCameraConfig.OFF_ROUTE_REROUTE_THRESHOLD_METERS) return
+
+        val planner = _routePlannerState.value
+        val destinationPoint = planner.destination?.point ?: track.points.lastOrNull() ?: return
+        val destinationName = planner.destination?.name ?: track.name
+        // Không tìm lại tuyến nếu đã đứng sát điểm cuối
+        if (GeoMath.distanceMeters(currentPoint, destinationPoint) <= NavigationCameraConfig.DESTINATION_ARRIVAL_RADIUS_METERS * 1.5) {
+            return
+        }
+
+        // Giữ lại các điểm dừng giữa chưa đi qua (cách hiện tại > 80m và gần đích hơn hoặc chưa qua)
+        val remainingIntermediates = planner.intermediates.filter { stop ->
+            GeoMath.distanceMeters(currentPoint, stop.point) > 80.0
+        }
+
+        lastAutoRerouteAttemptMs = nowMs
+        _autoRerouteUiState.update { it.copy(isRerouting = true) }
+
+        autoRerouteJob = viewModelScope.launch {
+            AutoReroutingService.calculatePriorityReroute(
+                currentLocation = currentPoint,
+                remainingStops = remainingIntermediates,
+                destination = destinationPoint,
+                destinationName = destinationName
+            ).onSuccess { result ->
+                if (_isTripNavigationActive.value) {
+                    _activeTrack.value = result.newTrack
+                    destinationArrivalDetector.reset(result.newTrack, destinationPoint)
+                    _autoRerouteUiState.update {
+                        it.copy(
+                            isRerouting = false,
+                            narrowRoadAlert = result.narrowRoadAlert,
+                            activeUTurnGuidance = null,
+                            lastRerouteSummaryVn = result.selectedCandidate.selectionPriorityReasonVn
+                        )
+                    }
+                    showMessage(
+                        "🔄 Đã tự động nhảy sang tuyến mới (${GeoMath.formatDistance(result.newTrack.totalDistanceMeters)}) • ${result.selectedCandidate.selectionPriorityReasonVn}"
+                    )
+                } else {
+                    _autoRerouteUiState.update { it.copy(isRerouting = false) }
+                }
+            }.onFailure {
+                _autoRerouteUiState.update { it.copy(isRerouting = false) }
+            }
+        }
+    }
+
+    /**
+     * Luồng 1 của cảnh báo đường hẹp / chặt hẻm liên tục:
+     * Người dùng tắt thông báo -> tiếp tục điều hướng bình thường theo tuyến mới.
+     */
+    fun dismissNarrowRoadAlert() {
+        _autoRerouteUiState.update { it.copy(narrowRoadAlert = null) }
+    }
+
+    /**
+     * Luồng 2 của cảnh báo đường hẹp / chặt hẻm liên tục:
+     * Người dùng bấm nút "Quay đầu" -> tìm điểm quay đầu (U-turn) dễ nhất tiếp theo và điều hướng tới đó.
+     */
+    fun requestUTurnToEasiestPoint() {
+        val currentPoint = locationTracker.latestReading.value?.point
+            ?: _rideProgress.value.currentLocation
+            ?: _activeTrack.value?.points?.firstOrNull()
+        if (currentPoint == null) {
+            showMessage("Chưa xác định được vị trí GPS để tìm điểm quay đầu.")
+            return
+        }
+        val heading = effectiveHeadingDegrees.value
+        val track = _activeTrack.value
+        val planner = _routePlannerState.value
+        val destinationPoint = planner.destination?.point ?: track?.points?.lastOrNull()
+        val destinationName = planner.destination?.name ?: track?.name.orEmpty()
+
+        autoRerouteJob?.cancel()
+        uTurnJob?.cancel()
+        _autoRerouteUiState.update {
+            it.copy(
+                narrowRoadAlert = null,
+                isFindingUTurn = true
+            )
+        }
+
+        uTurnJob = viewModelScope.launch {
+            AutoReroutingService.findEasiestUTurnAndReroute(
+                currentLocation = currentPoint,
+                headingDegrees = heading,
+                currentTrack = track,
+                destination = destinationPoint,
+                destinationName = destinationName
+            ).onSuccess { plan ->
+                if (_isTripNavigationActive.value) {
+                    plan.updatedTrack?.let { newTrack ->
+                        _activeTrack.value = newTrack
+                        destinationArrivalDetector.reset(newTrack, destinationPoint)
+                    }
+                    _autoRerouteUiState.update {
+                        it.copy(
+                            isFindingUTurn = false,
+                            activeUTurnGuidance = plan.guidance
+                        )
+                    }
+                    _followMyLocation.value = true
+                    _recenterToken.update { it + 1 }
+                    showMessage("↩ Điều hướng đến điểm quay đầu dễ nhất: ${plan.guidance.labelVn}")
+                } else {
+                    _autoRerouteUiState.update { it.copy(isFindingUTurn = false) }
+                }
+            }.onFailure {
+                _autoRerouteUiState.update { it.copy(isFindingUTurn = false) }
+                showMessage("Không thể tính điểm quay đầu lúc này, hãy quay đầu ở ngã rẽ rộng tiếp theo.")
+            }
+        }
+    }
+
+    fun cancelUTurnGuidance() {
+        _autoRerouteUiState.update { it.copy(activeUTurnGuidance = null) }
     }
 
     private fun observeRideProgressUpdates() {
@@ -712,8 +950,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _dynamicAlertRadiusMeters,
                     _roadAutoSpeedLimit
                 ) { mode, radius, roadAuto -> Triple(mode, radius, roadAuto) },
-                _hudConfig
-            ) { (reading, track, obsForDisplay), (mode, radiusMeters, roadAuto), hud ->
+                _hudConfig,
+                _autoRerouteUiState
+            ) { (reading, track, obsForDisplay), (mode, radiusMeters, roadAuto), hud, rerouteUi ->
                 val currentPt = reading?.point ?: track?.points?.firstOrNull()
                 val baseStats = if (currentPt == null) {
                     RideProgressStats()
@@ -728,7 +967,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         speedKmh = reading?.speedKmh ?: 0f,
                         track = track,
                         allObstacles = obsForDisplay,
-                        upcomingAlertRadiusMeters = alertRadius
+                        upcomingAlertRadiusMeters = alertRadius,
+                        offRouteThresholdMeters = NavigationCameraConfig.OFF_ROUTE_REROUTE_THRESHOLD_METERS,
+                        activeUTurnGuidance = rerouteUi.activeUTurnGuidance
                     )
                 }
 
@@ -1420,8 +1661,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * Bắt đầu chế độ dẫn đường Trip kiểu Google Maps:
-     * - Khóa bám theo vị trí hiện tại, bật GPS tần suất cao và xoay bản đồ theo hướng đi tới.
-     * - Tự động thoát chế độ xem tổng quan nhiều tuyến để tập trung dẫn đường rõ nét.
+     * - Lập tức zoom vào đúng vị trí GPS hiện tại ở mức [NavigationCameraConfig.ZOOM_LEVEL_DEFAULT_TRACKING]
+     *   và bật chế độ tự động bám theo (auto-follow / tracking) + xoay bản đồ theo hướng đi tới.
+     * - Khởi động bộ Dynamic Speed Zoom (vùng đệm 40–50 km/h), Auto-Rerouting (> 40m) & Auto-Stop tại Đích.
      */
     fun startTripNavigation() {
         locationTracker.startTracking()
@@ -1429,23 +1671,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_showAllMapRoutesOverview.value) {
             _showAllMapRoutesOverview.value = false
         }
+        autoRerouteJob?.cancel()
+        uTurnJob?.cancel()
+        lastAutoRerouteAttemptMs = 0L
+        dynamicSpeedZoomController.reset()
+        destinationArrivalDetector.reset(
+            track = _activeTrack.value,
+            explicitDestination = _routePlannerState.value.destination?.point
+        )
+        _autoRerouteUiState.value = AutoRerouteUiState()
         _isTripNavigationActive.value = true
         _isHeadingLockEnabled.value = true
         _followMyLocation.value = true
         _tripStartToken.update { it + 1 }
         _recenterToken.update { it + 1 }
-        showMessage("Đã bắt đầu dẫn đường — bản đồ tự xoay theo hướng đi tới!")
+        showMessage("Đã bắt đầu dẫn đường — camera tự zoom & bám theo GPS của bạn!")
     }
 
     /**
-     * Dừng chế độ dẫn đường Trip, tắt khóa xoay để trả bản đồ thẳng về hướng Bắc và đưa GPS về tiết kiệm pin.
+     * Dừng chế độ dẫn đường Trip (chủ động hoặc tự động khi đã đến điểm cuối),
+     * tắt khóa xoay để trả bản đồ thẳng về hướng Bắc và đưa GPS về tiết kiệm pin.
      */
-    fun stopTripNavigation() {
+    fun stopTripNavigation(arrivedAtDestination: Boolean = false) {
         if (!_isTripNavigationActive.value) return
+        autoRerouteJob?.cancel()
+        uTurnJob?.cancel()
+        dynamicSpeedZoomController.reset()
+        _autoRerouteUiState.value = AutoRerouteUiState()
         _isTripNavigationActive.value = false
         _isHeadingLockEnabled.value = false
         locationTracker.setHighFrequencyNavigationMode(false)
-        showMessage("Đã kết thúc chế độ dẫn đường — bản đồ về hướng Bắc")
+        if (arrivedAtDestination) {
+            showMessage("🏁 Bạn đã đến điểm cuối! Đã tự động tắt chế độ điều hướng.")
+        } else {
+            showMessage("Đã kết thúc chế độ dẫn đường — bản đồ về hướng Bắc")
+        }
     }
 
     fun generateAndJoinNewRoom(displayName: String, roomPin: String) {
@@ -1601,6 +1861,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun disconnectObd() {
         bleObdModule.disconnect()
         showMessage("Đã ngắt kết nối OBD xe")
+    }
+
+    fun runObdDiagnosticProbe() {
+        bleObdModule.runManualDiagnosticProbe()
+            .onSuccess { showMessage("Đang chạy bộ dò giao thức & bắt log thô OBD (chỉ đọc)...") }
+            .onFailure { err -> showMessage(err.localizedMessage ?: "Cần kết nối cục OBD trước khi dò") }
+    }
+
+    fun clearObdDiagnosticLogs() {
+        bleObdModule.clearDiagnosticLogs()
+        showMessage("Đã xóa log chẩn đoán OBD")
+    }
+
+    fun notifyObdLogCopied() {
+        showMessage("Đã sao chép Log chẩn đoán OBD vào bộ nhớ tạm — bạn có thể dán gửi Cốm kiểm tra!")
     }
 
     fun toggleObdDemoMode(enable: Boolean) {

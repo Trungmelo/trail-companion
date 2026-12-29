@@ -1,5 +1,8 @@
 package com.trailcompanion.vn.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,6 +25,8 @@ import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.BluetoothSearching
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.LocalGasStation
@@ -57,13 +62,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.trailcompanion.vn.obd.AfrSensorMode
 import com.trailcompanion.vn.obd.BleScannedDevice
+import com.trailcompanion.vn.obd.DetectedObdProtocol
 import com.trailcompanion.vn.obd.ObdConnectionStatus
+import com.trailcompanion.vn.obd.ObdDiagnosticState
 import com.trailcompanion.vn.obd.ObdVehicleTelemetry
 import com.trailcompanion.vn.obd.VehicleAlert
 import com.trailcompanion.vn.obd.VehicleAlertSeverity
@@ -79,6 +88,7 @@ import kotlin.math.roundToInt
 @Composable
 fun VehicleTelemetryScreen(
     telemetry: ObdVehicleTelemetry,
+    diagnosticState: ObdDiagnosticState = ObdDiagnosticState(),
     config: VehicleMonitorConfig,
     scannedDevices: List<BleScannedDevice>,
     isScanning: Boolean,
@@ -89,13 +99,19 @@ fun VehicleTelemetryScreen(
     onConnectDevice: (BleScannedDevice) -> Unit,
     onReconnectLastDevice: () -> Unit,
     onDisconnectObd: () -> Unit,
+    onRunDiagnosticProbe: () -> Unit = {},
+    onClearDiagnosticLogs: () -> Unit = {},
+    onDiagnosticLogCopied: () -> Unit = {},
     onToggleDemoMode: (Boolean) -> Unit,
     onResetFuelTankFull: () -> Unit,
     onCalibrateFuelRefuel: (Float) -> Unit,
     onResetPeaks: () -> Unit,
     onUpdateConfig: ((VehicleMonitorConfig) -> VehicleMonitorConfig) -> Unit
 ) {
+    val context = LocalContext.current
     var showSettings by remember { mutableStateOf(false) }
+    var showDiagnostics by remember { mutableStateOf(true) }
+    var showGattServices by remember { mutableStateOf(false) }
     var showRefuelCalibDialog by remember { mutableStateOf(false) }
     var refuelLitersInput by remember { mutableStateOf("") }
 
@@ -664,6 +680,29 @@ fun VehicleTelemetryScreen(
             }
         }
 
+        // 6b. Hộp Chẩn đoán lỗi, Tự dò loại OBD & Log thô (HEX / ASCII) cho ECU độ
+        item {
+            ObdDiagnosticConsoleCard(
+                telemetry = telemetry,
+                diagnosticState = diagnosticState,
+                expanded = showDiagnostics,
+                showGattServices = showGattServices,
+                onToggleExpanded = { showDiagnostics = !showDiagnostics },
+                onToggleGattServices = { showGattServices = !showGattServices },
+                onRunDiagnosticProbe = onRunDiagnosticProbe,
+                onClearLogs = onClearDiagnosticLogs,
+                onCopyReport = {
+                    val report = diagnosticState.buildShareableReportText(
+                        deviceName = telemetry.adapterName,
+                        macAddress = telemetry.adapterMac
+                    )
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("TrailCompanion OBD Log", report))
+                    onDiagnosticLogCopied()
+                }
+            )
+        }
+
         // 7. Cài đặt Ngưỡng cảnh báo & Bình xăng (thu gọn / mở rộng)
         item {
             Card(
@@ -906,6 +945,325 @@ private fun StepperSettingRow(
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             OutlinedButton(onClick = onMinus) { Text("−", fontWeight = FontWeight.Bold) }
             OutlinedButton(onClick = onPlus) { Text("+", fontWeight = FontWeight.Bold) }
+        }
+    }
+}
+
+@Composable
+private fun ObdDiagnosticConsoleCard(
+    telemetry: ObdVehicleTelemetry,
+    diagnosticState: ObdDiagnosticState,
+    expanded: Boolean,
+    showGattServices: Boolean,
+    onToggleExpanded: () -> Unit,
+    onToggleGattServices: () -> Unit,
+    onRunDiagnosticProbe: () -> Unit,
+    onClearLogs: () -> Unit,
+    onCopyReport: () -> Unit
+) {
+    val protocolColor = when (diagnosticState.detectedProtocol) {
+        DetectedObdProtocol.DN_TUNING_BINARY,
+        DetectedObdProtocol.ELM327_ASCII -> Color(0xFF4ADE80)
+        DetectedObdProtocol.CUSTOM_ECU_BINARY,
+        DetectedObdProtocol.CUSTOM_ECU_ASCII -> Color(0xFFFACC15)
+        DetectedObdProtocol.UNKNOWN -> Color(0xFFFB923C)
+    }
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, protocolColor.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpanded),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.BugReport, contentDescription = null, tint = protocolColor)
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Chẩn đoán lỗi, Tự dò loại OBD & Log thô",
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        text = "Loại dò được: ${diagnosticState.detectedProtocol.labelVn}",
+                        fontSize = 11.5.sp,
+                        color = protocolColor,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = Color(0xFFCBD5E1)
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider(color = Color(0xFF334155))
+
+                // Bảng thống kê trạng thái 4 tầng BLE -> UART -> TX -> RX
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF0B1220),
+                    border = BorderStroke(1.dp, Color(0xFF1E293B))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Kênh UART: ${diagnosticState.selectedTransportProfile} • MTU: ${diagnosticState.negotiatedMtu}B",
+                            color = Color(0xFF7DD3FC),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Notify: ${diagnosticState.notifyMode} • CCCD: ${diagnosticState.cccdWriteStatus}",
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            text = "TX gửi: ${diagnosticState.txSentCount} (OK ${diagnosticState.txSuccessCount} / Lỗi ${diagnosticState.txFailCount}) • RX: ${diagnosticState.rxTotalBytes}B (${diagnosticState.rxChunkCount} gói) • Đọc được: ${diagnosticState.validFramesCount}",
+                            color = if (diagnosticState.rxTotalBytes > 0) Color(0xFF4ADE80) else Color(0xFFFCA5A5),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        diagnosticState.elmChipIdentity?.let { chip ->
+                            Text(
+                                text = "Chip phát hiện: $chip" + (diagnosticState.elmProtocolName?.let { " • Bus: $it" } ?: ""),
+                                color = Color(0xFFFDE047),
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+
+                // Kết luận bắt bệnh tự động + Gợi ý xử lý
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF1E293B),
+                    border = BorderStroke(1.dp, protocolColor.copy(alpha = 0.55f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = if (diagnosticState.isProbing) "⏳ Đang tự dò loại OBD..." else "📋 Kết luận chẩn đoán:",
+                            color = protocolColor,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = diagnosticState.diagnosisVerdictVn,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        diagnosticState.diagnosisSuggestionsVn.forEach { tip ->
+                            Text(
+                                text = "• $tip",
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+                }
+
+                // Cụm nút thao tác: Tự dò lại / Sao chép Log / Xóa log
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onRunDiagnosticProbe,
+                        modifier = Modifier.weight(1f),
+                        enabled = !diagnosticState.isProbing && telemetry.status == ObdConnectionStatus.CONNECTED,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
+                    ) {
+                        Text(
+                            text = if (diagnosticState.isProbing) "Đang dò..." else "🔍 Dò lại OBD",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = Color.White
+                        )
+                    }
+                    Button(
+                        onClick = onCopyReport,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF15803D))
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Sao chép Log",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = Color.White
+                        )
+                    }
+                }
+
+                // Mẫu byte thô RX gần nhất (HEX & ASCII)
+                if (diagnosticState.lastRawHexPreview.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFF020617),
+                        border = BorderStroke(1.dp, Color(0xFF334155))
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "Gói RX gần nhất (HEX):",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = diagnosticState.lastRawHexPreview,
+                                color = Color(0xFF4ADE80),
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Text(
+                                text = "ASCII: ${diagnosticState.lastRawAsciiPreview}",
+                                color = Color(0xFFFDE047),
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+
+                // Danh sách GATT Services & Characteristics (thu gọn/mở rộng)
+                if (diagnosticState.discoveredServices.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onToggleGattServices)
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Chi tiết GATT Services (${diagnosticState.discoveredServices.size} dịch vụ)",
+                            color = Color(0xFF38BDF8),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Icon(
+                            imageVector = if (showGattServices) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = Color(0xFF38BDF8),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    if (showGattServices) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFF020617),
+                            border = BorderStroke(1.dp, Color(0xFF1E293B))
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                diagnosticState.discoveredServices.forEach { svc ->
+                                    Text(
+                                        text = "• ${svc.knownLabel}\n  ${svc.uuid}",
+                                        color = Color(0xFF7DD3FC),
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    svc.characteristics.forEach { ch ->
+                                        val badge = buildString {
+                                            if (ch.isSelectedWrite) append(" ★TX")
+                                            if (ch.isSelectedNotify) append(" ★RX")
+                                        }
+                                        Text(
+                                            text = "    ↳ ${ch.uuid.take(8)}… [${ch.propertiesText}]$badge",
+                                            color = if (badge.isNotBlank()) Color(0xFF4ADE80) else Color(0xFF94A3B8),
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Bảng Log trực tiếp (20 dòng gần nhất)
+                if (diagnosticState.logs.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Nhật ký kết nối trực tiếp (${diagnosticState.logs.size} dòng):",
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        TextButton(onClick = onClearLogs) {
+                            Text("Xóa log", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFF020617),
+                        border = BorderStroke(1.dp, Color(0xFF1E293B))
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            diagnosticState.logs.takeLast(18).forEach { entry ->
+                                val tagColor = when (entry.tag) {
+                                    "RX" -> Color(0xFF4ADE80)
+                                    "TX" -> Color(0xFF38BDF8)
+                                    "WARN" -> Color(0xFFFCA5A5)
+                                    "PROBE" -> Color(0xFFFDE047)
+                                    else -> Color(0xFFCBD5E1)
+                                }
+                                Text(
+                                    text = buildString {
+                                        append("[${entry.timestampText}][${entry.tag}] ${entry.message}")
+                                        if (!entry.hexBytes.isNullOrBlank()) append("\n  HEX: ${entry.hexBytes}")
+                                    },
+                                    color = tagColor,
+                                    fontSize = 10.sp,
+                                    lineHeight = 13.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

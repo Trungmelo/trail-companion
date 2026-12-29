@@ -89,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.trailcompanion.vn.core.model.AutoRerouteUiState
 import com.trailcompanion.vn.core.model.DynamicTrailMap
 import com.trailcompanion.vn.core.model.GeoPoint3D
 import com.trailcompanion.vn.core.model.HudWidgetId
@@ -96,6 +97,7 @@ import com.trailcompanion.vn.core.model.ManeuverDirection
 import com.trailcompanion.vn.core.model.MapHudConfig
 import com.trailcompanion.vn.core.model.MapVisibleBounds
 import com.trailcompanion.vn.core.model.MotionSafetyState
+import com.trailcompanion.vn.core.model.NarrowRoadAlert
 import com.trailcompanion.vn.core.model.ObstacleType
 import com.trailcompanion.vn.core.model.ObstacleVisibilityMode
 import com.trailcompanion.vn.core.model.OfflineCacheStatus
@@ -139,6 +141,10 @@ fun MapRideScreen(
     savedDynamicMaps: List<DynamicTrailMap>,
     routeSelectorPromptToken: Int,
     routePlannerState: RoutePlannerState,
+    autoRerouteUiState: AutoRerouteUiState = AutoRerouteUiState(),
+    onDismissNarrowRoadAlert: () -> Unit = {},
+    onRequestUTurnToEasiestPoint: () -> Unit = {},
+    onCancelUTurnGuidance: () -> Unit = {},
     onBottomPanelExpandedChange: (Boolean) -> Unit,
     onBottomNavVisibleChange: (Boolean) -> Unit,
     onToggleLandscapeMode: () -> Unit,
@@ -331,6 +337,82 @@ fun MapRideScreen(
                             onOpenMenu = { showBurgerMenuDialog = true },
                             onStopTrip = onStopTripNavigation
                         )
+
+                        // Trạng thái đang tự động tìm lại tuyến (> 40m) hoặc đang tìm điểm Quay đầu dễ nhất
+                        if (autoRerouteUiState.isRerouting || autoRerouteUiState.isFindingUTurn) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color(0xFF0369A1).copy(alpha = 0.94f),
+                                border = BorderStroke(1.dp, Color(0xFF7DD3FC)),
+                                shadowElevation = 4.dp
+                            ) {
+                                Text(
+                                    text = if (autoRerouteUiState.isFindingUTurn) {
+                                        "↩ Đang tìm điểm quay đầu (U-turn) dễ nhất tiếp theo..."
+                                    } else {
+                                        "🔄 Lệch tuyến > 40m — đang tự động chọn tuyến mới tối ưu..."
+                                    },
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+
+                        // Cảnh báo đường khó / chặt hẻm liên tục / đường chỉ vừa 1 xe máy với 2 luồng xử lý
+                        autoRerouteUiState.narrowRoadAlert?.let { alert ->
+                            Spacer(modifier = Modifier.height(6.dp))
+                            NarrowRoadWarningCard(
+                                alert = alert,
+                                onDismissContinue = onDismissNarrowRoadAlert,
+                                onRequestUTurn = onRequestUTurnToEasiestPoint
+                            )
+                        }
+
+                        // Chip nhỏ cho phép tắt nhanh chỉ dẫn Quay đầu nếu người chạy đã quay xong
+                        autoRerouteUiState.activeUTurnGuidance?.let { uTurn ->
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color(0xFF581C87).copy(alpha = 0.94f),
+                                border = BorderStroke(1.dp, Color(0xFFD8B4FE)),
+                                shadowElevation = 5.dp
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.UTurnLeft,
+                                        contentDescription = null,
+                                        tint = Color(0xFFFDE047),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Điểm quay đầu: ${uTurn.labelVn}",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(onClick = onCancelUTurnGuidance) {
+                                        Text(
+                                            text = "Đã quay",
+                                            color = Color(0xFFFDE047),
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 11.5.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     } else if (hudConfig.showTopHeaderBar) {
                         Row(
                             modifier = Modifier
@@ -1436,8 +1518,17 @@ private fun GoogleMapsStyleTripBanner(
 ) {
     val direction = hint?.direction ?: ManeuverDirection.STRAIGHT
     val isOffRoute = direction == ManeuverDirection.OFF_ROUTE
-    val bannerColor = if (isOffRoute) Color(0xFF991B1B) else Color(0xFF065F46)
-    val accentColor = if (isOffRoute) Color(0xFFFDE047) else Color(0xFF6EE7B7)
+    val isUTurn = direction == ManeuverDirection.U_TURN
+    val bannerColor = when {
+        isUTurn -> Color(0xFF581C87)
+        isOffRoute -> Color(0xFF991B1B)
+        else -> Color(0xFF065F46)
+    }
+    val accentColor = when {
+        isUTurn -> Color(0xFFFDE047)
+        isOffRoute -> Color(0xFFFDE047)
+        else -> Color(0xFF6EE7B7)
+    }
 
     val maneuverIcon: ImageVector = when (direction) {
         ManeuverDirection.STRAIGHT -> Icons.Default.Straight
@@ -1447,6 +1538,7 @@ private fun GoogleMapsStyleTripBanner(
         ManeuverDirection.SLIGHT_RIGHT -> Icons.Default.TurnSlightRight
         ManeuverDirection.TURN_RIGHT -> Icons.Default.TurnRight
         ManeuverDirection.SHARP_RIGHT -> Icons.Default.TurnSharpRight
+        ManeuverDirection.U_TURN -> Icons.Default.UTurnLeft
         ManeuverDirection.ARRIVE -> Icons.Default.Flag
         ManeuverDirection.OFF_ROUTE -> Icons.Default.UTurnLeft
     }
@@ -1552,6 +1644,114 @@ private fun GoogleMapsStyleTripBanner(
                     tint = Color.White,
                     modifier = Modifier.size(22.dp)
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Thẻ cảnh báo tuyến mới đi vào đoạn chặt hẻm liên tục hoặc đường quá hẹp (chỉ vừa 1 xe máy):
+ * - Tắt thông báo (✕ / "Đi tiếp"): Tiếp tục điều hướng theo tuyến mới.
+ * - Nhấn nút "Quay đầu": Điều hướng đến điểm quay đầu (U-turn) dễ nhất tiếp theo.
+ */
+@Composable
+private fun NarrowRoadWarningCard(
+    alert: NarrowRoadAlert,
+    onDismissContinue: () -> Unit,
+    onRequestUTurn: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFF7C2D12).copy(alpha = 0.96f),
+        border = BorderStroke(1.5.dp, Color(0xFFFACC15)),
+        shadowElevation = 8.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = "Cảnh báo đường hẹp / chặt hẻm",
+                    tint = Color(0xFFFDE047),
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = alert.headlineVn,
+                        color = Color(0xFFFDE047),
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 13.5.sp
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = alert.detailVn,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+                IconButton(
+                    onClick = onDismissContinue,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Tắt thông báo và tiếp tục đi tuyến mới",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onDismissContinue,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF334155),
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text(
+                        text = "Đi tiếp tuyến mới",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp
+                    )
+                }
+                Button(
+                    onClick = onRequestUTurn,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFFACC15),
+                        contentColor = Color(0xFF0F172A)
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.UTurnLeft,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Quay đầu",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 13.sp
+                    )
+                }
             }
         }
     }

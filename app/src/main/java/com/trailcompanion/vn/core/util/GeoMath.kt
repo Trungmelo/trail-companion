@@ -12,6 +12,8 @@ import com.trailcompanion.vn.core.model.RideProgressStats
 import com.trailcompanion.vn.core.model.TrailTrack
 import com.trailcompanion.vn.core.model.TrailWaypoint
 import com.trailcompanion.vn.core.model.TripNavigationHint
+import com.trailcompanion.vn.core.model.UTurnGuidanceState
+import com.trailcompanion.vn.map.contract.NavigationCameraConfig
 import java.util.UUID
 import kotlin.math.asin
 import kotlin.math.atan2
@@ -140,8 +142,23 @@ object GeoMath {
         cumulativeAtPoint: DoubleArray,
         remainingDistanceMeters: Double,
         offRouteDistanceMeters: Double,
-        isOffRoute: Boolean
+        isOffRoute: Boolean,
+        activeUTurnGuidance: UTurnGuidanceState? = null
     ): TripNavigationHint {
+        if (activeUTurnGuidance != null) {
+            val distToUTurn = distanceMeters(currentLocation, activeUTurnGuidance.targetPoint)
+            val bearingToUTurn = bearingDegrees(currentLocation, activeUTurnGuidance.targetPoint).toFloat()
+            return TripNavigationHint(
+                direction = ManeuverDirection.U_TURN,
+                distanceToManeuverMeters = distToUTurn,
+                primaryInstructionVn = "Quay đầu tại ${activeUTurnGuidance.labelVn}",
+                secondaryDetailVn = activeUTurnGuidance.detailVn.ifBlank {
+                    "Đi tới điểm quay đầu dễ nhất phía trước"
+                },
+                routeForwardBearingDegrees = bearingToUTurn
+            )
+        }
+
         if (track == null || track.points.size < 2) {
             return TripNavigationHint(
                 direction = ManeuverDirection.STRAIGHT,
@@ -401,6 +418,16 @@ object GeoMath {
         return out
     }
 
+    /**
+     * Khoảng cách vuông góc (mét) từ điểm [p] đến đoạn thẳng nối [a] và [b].
+     * Giúp đo độ lệch tuyến chính xác trên các đoạn đường thẳng dài giữa 2 đỉnh GPS.
+     */
+    fun distancePointToSegmentMeters(
+        p: GeoPoint3D,
+        a: GeoPoint3D,
+        b: GeoPoint3D
+    ): Double = perpendicularDistanceMeters(p, a, b)
+
     private fun perpendicularDistanceMeters(
         p: GeoPoint3D,
         a: GeoPoint3D,
@@ -575,7 +602,9 @@ object GeoMath {
         speedKmh: Float,
         track: TrailTrack?,
         allObstacles: List<ObstacleAlert>,
-        upcomingAlertRadiusMeters: Double = 2_500.0
+        upcomingAlertRadiusMeters: Double = 2_500.0,
+        offRouteThresholdMeters: Double = NavigationCameraConfig.OFF_ROUTE_REROUTE_THRESHOLD_METERS,
+        activeUTurnGuidance: UTurnGuidanceState? = null
     ): RideProgressStats {
         val upcomingPair = allObstacles
             .map { obs -> obs to distanceMeters(currentLocation, obs.point) }
@@ -598,29 +627,37 @@ object GeoMath {
                     cumulativeAtPoint = DoubleArray(0),
                     remainingDistanceMeters = 0.0,
                     offRouteDistanceMeters = 0.0,
-                    isOffRoute = false
+                    isOffRoute = false,
+                    activeUTurnGuidance = activeUTurnGuidance
                 )
             )
         }
 
-        // Tìm điểm trên track gần người dùng nhất và cộng dồn quãng đường
+        // Tìm đoạn/điểm trên track gần người dùng nhất (đo vuông góc tới từng đoạn để chính xác với ngưỡng 40m)
         var nearestIndex = 0
         var minDistanceToTrack = Double.MAX_VALUE
         val cumulativeAtPoint = DoubleArray(track.points.size)
         for (i in track.points.indices) {
             if (i > 0) {
                 cumulativeAtPoint[i] = cumulativeAtPoint[i - 1] + distanceMeters(track.points[i - 1], track.points[i])
+                val segDist = distancePointToSegmentMeters(currentLocation, track.points[i - 1], track.points[i])
+                if (segDist < minDistanceToTrack) {
+                    minDistanceToTrack = segDist
+                    val dPrev = distanceMeters(currentLocation, track.points[i - 1])
+                    val dCurr = distanceMeters(currentLocation, track.points[i])
+                    nearestIndex = if (dPrev <= dCurr) i - 1 else i
+                }
             }
-            val d = distanceMeters(currentLocation, track.points[i])
-            if (d < minDistanceToTrack) {
-                minDistanceToTrack = d
+            val dVertex = distanceMeters(currentLocation, track.points[i])
+            if (dVertex < minDistanceToTrack) {
+                minDistanceToTrack = dVertex
                 nearestIndex = i
             }
         }
 
         val traveled = cumulativeAtPoint[nearestIndex]
         val routeRemaining = max(0.0, track.totalDistanceMeters - traveled)
-        val offRoute = minDistanceToTrack > 100.0
+        val offRoute = minDistanceToTrack > offRouteThresholdMeters
         val offRouteBearing = if (offRoute) {
             bearingDegrees(currentLocation, track.points[nearestIndex]).toFloat()
         } else {
@@ -660,7 +697,8 @@ object GeoMath {
             cumulativeAtPoint = cumulativeAtPoint,
             remainingDistanceMeters = remaining,
             offRouteDistanceMeters = minDistanceToTrack,
-            isOffRoute = offRoute
+            isOffRoute = offRoute,
+            activeUTurnGuidance = activeUTurnGuidance
         )
 
         return RideProgressStats(

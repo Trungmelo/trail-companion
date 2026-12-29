@@ -93,6 +93,7 @@ class MainActivity : ComponentActivity() {
                 val safetyState by viewModel.safetyState.collectAsStateWithLifecycle()
                 val healthState by viewModel.healthState.collectAsStateWithLifecycle()
                 val obdState by viewModel.obdState.collectAsStateWithLifecycle()
+                val obdDiagnosticState by viewModel.obdDiagnosticState.collectAsStateWithLifecycle()
                 val vehicleConfig by viewModel.vehicleConfig.collectAsStateWithLifecycle()
                 val scannedBleDevices by viewModel.scannedBleDevices.collectAsStateWithLifecycle()
                 val isBleScanning by viewModel.isBleScanning.collectAsStateWithLifecycle()
@@ -106,6 +107,7 @@ class MainActivity : ComponentActivity() {
                 val savedDynamicMaps by viewModel.savedDynamicMaps.collectAsStateWithLifecycle()
                 val routeSelectorPromptToken by viewModel.routeSelectorPromptToken.collectAsStateWithLifecycle()
                 val routePlannerState by viewModel.routePlannerState.collectAsStateWithLifecycle()
+                val autoRerouteUiState by viewModel.autoRerouteUiState.collectAsStateWithLifecycle()
                 val hudConfig by viewModel.hudConfig.collectAsStateWithLifecycle()
                 val isBottomPanelExpanded by viewModel.isBottomPanelExpanded.collectAsStateWithLifecycle()
                 val isBottomNavVisible by viewModel.isBottomNavVisible.collectAsStateWithLifecycle()
@@ -259,6 +261,10 @@ class MainActivity : ComponentActivity() {
                                     savedDynamicMaps = savedDynamicMaps,
                                     routeSelectorPromptToken = routeSelectorPromptToken,
                                     routePlannerState = routePlannerState,
+                                    autoRerouteUiState = autoRerouteUiState,
+                                    onDismissNarrowRoadAlert = { viewModel.dismissNarrowRoadAlert() },
+                                    onRequestUTurnToEasiestPoint = { viewModel.requestUTurnToEasiestPoint() },
+                                    onCancelUTurnGuidance = { viewModel.cancelUTurnGuidance() },
                                     onBottomPanelExpandedChange = { expanded ->
                                         viewModel.setBottomPanelExpanded(expanded)
                                     },
@@ -394,6 +400,7 @@ class MainActivity : ComponentActivity() {
 
                                 TAB_VEHICLE_ECU -> VehicleTelemetryScreen(
                                     telemetry = obdState,
+                                    diagnosticState = obdDiagnosticState,
                                     config = vehicleConfig,
                                     scannedDevices = scannedBleDevices,
                                     isScanning = isBleScanning,
@@ -424,6 +431,9 @@ class MainActivity : ComponentActivity() {
                                     onConnectDevice = { dev -> viewModel.connectObdDevice(dev) },
                                     onReconnectLastDevice = { viewModel.reconnectLastObdDevice() },
                                     onDisconnectObd = { viewModel.disconnectObd() },
+                                    onRunDiagnosticProbe = { viewModel.runObdDiagnosticProbe() },
+                                    onClearDiagnosticLogs = { viewModel.clearObdDiagnosticLogs() },
+                                    onDiagnosticLogCopied = { viewModel.notifyObdLogCopied() },
                                     onToggleDemoMode = { enable -> viewModel.toggleObdDemoMode(enable) },
                                     onResetFuelTankFull = { viewModel.resetFuelTankFull() },
                                     onCalibrateFuelRefuel = { liters -> viewModel.calibrateFuelRefuel(liters) },

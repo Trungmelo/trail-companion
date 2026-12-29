@@ -39,6 +39,7 @@ import com.trailcompanion.vn.core.model.ObstacleAlert
 import com.trailcompanion.vn.core.model.ObstacleType
 import com.trailcompanion.vn.core.model.ObstacleVisibilityMode
 import com.trailcompanion.vn.core.util.GeoMath
+import com.trailcompanion.vn.map.contract.NavigationCameraConfig
 import com.trailcompanion.vn.map.contract.OsmTileStyle
 import com.trailcompanion.vn.map.contract.RideMapRenderState
 import org.osmdroid.config.Configuration
@@ -98,9 +99,11 @@ fun OsmDroidRideMapView(
     var lastFittedTrackId by remember { mutableStateOf<String?>(null) }
     var lastHandledFitRouteToken by remember { mutableIntStateOf(0) }
     var lastHandledTripStartToken by remember { mutableIntStateOf(0) }
+    var pendingInitialGpsSnapOnStart by remember { mutableStateOf(false) }
     var lastHandledRecenterToken by remember { mutableIntStateOf(0) }
     var lastHandledZoomInToken by remember { mutableIntStateOf(0) }
     var lastHandledZoomOutToken by remember { mutableIntStateOf(0) }
+    var lastHandledDynamicZoomToken by remember { mutableIntStateOf(0) }
     var lastHandledFocusToken by remember { mutableIntStateOf(0) }
     var lastAnimatedLocation by remember { mutableStateOf<GeoPoint3D?>(null) }
     var lastTargetOrientation by remember { mutableFloatStateOf(0f) }
@@ -395,14 +398,17 @@ fun OsmDroidRideMapView(
                 val explicitFitRequested = state.fitRouteRequestToken != lastHandledFitRouteToken
                 if (lastFittedTrackId != fitKey || explicitFitRequested) {
                     lastHandledFitRouteToken = state.fitRouteRequestToken
-                    val fitPoints = if (state.showAllMapRoutesOverview && dynMap != null && dynMap.routes.size > 1) {
-                        dynMap.routes.flatMap { it.points }
-                    } else {
-                        track.points
-                    }
-                    if (fitPoints.isNotEmpty()) {
-                        lastFittedTrackId = fitKey
-                        fitTrackBounds(view, fitPoints.map { GeoPoint(it.latitude, it.longitude) })
+                    lastFittedTrackId = fitKey
+                    // Khi đang dẫn đường (VD vừa Auto-Rerouting nhảy sang tuyến mới), KHÔNG zoom tổng quan làm mất bám GPS!
+                    if (!state.isTripNavigationActive || explicitFitRequested) {
+                        val fitPoints = if (state.showAllMapRoutesOverview && dynMap != null && dynMap.routes.size > 1) {
+                            dynMap.routes.flatMap { it.points }
+                        } else {
+                            track.points
+                        }
+                        if (fitPoints.isNotEmpty()) {
+                            fitTrackBounds(view, fitPoints.map { GeoPoint(it.latitude, it.longitude) })
+                        }
                     }
                 }
             }
@@ -539,6 +545,22 @@ fun OsmDroidRideMapView(
                 view.overlays.add(marker)
             }
 
+            // 5c. Ghim điểm Quay đầu (U-turn) dễ nhất tiếp theo khi người chạy bấm nút "Quay đầu"
+            state.uTurnTargetPoint?.let { uTurnPt ->
+                val uTurnMarker = Marker(view).apply {
+                    position = GeoPoint(uTurnPt.latitude, uTurnPt.longitude)
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                    icon = createBadgePinDrawable(
+                        context = view.context,
+                        label = "↩ QUAY ĐẦU",
+                        bgColor = Color.rgb(124, 58, 237)
+                    )
+                    title = state.uTurnTargetLabel ?: "Điểm quay đầu dễ nhất tiếp theo"
+                    snippet = "Đi tới điểm này để quay đầu an toàn ra đường lớn"
+                }
+                view.overlays.add(uTurnMarker)
+            }
+
             // 6. Vẽ vị trí hiện tại & điều khiển góc xoay Heading-Up (BUG-002 & BUG-023)
             val headingRotationModeOn = state.isHeadingLockEnabled || state.isTripNavigationActive
             val isHeadingUpFollowing = headingRotationModeOn && state.followMyLocation
@@ -552,6 +574,15 @@ fun OsmDroidRideMapView(
             // BUG-023: Luôn đảm bảo trả bản đồ thẳng về hướng Bắc (0°) khi tắt Khóa hướng / kết thúc Trip!
             val tripStartRequested = state.tripStartRequestToken != lastHandledTripStartToken
             val recenterRequested = state.recenterRequestToken != lastHandledRecenterToken
+            val dynamicZoomRequested = state.dynamicZoomRequestToken != lastHandledDynamicZoomToken
+
+            if (tripStartRequested) {
+                lastHandledTripStartToken = state.tripStartRequestToken
+                pendingInitialGpsSnapOnStart = true
+            }
+            if (!state.isTripNavigationActive) {
+                pendingInitialGpsSnapOnStart = false
+            }
 
             if (isHeadingUpFollowing) {
                 isAnimatingToNorth = false
@@ -611,22 +642,59 @@ fun OsmDroidRideMapView(
                 val headingChangedDuringTrip = isHeadingUpFollowing &&
                     abs(GeoMath.shortestAngleDeltaDegrees(lastCameraHeading, state.headingDegrees)) >= 6f
 
-                // Khi bấm Bắt đầu Trip HOẶC bấm Về vị trí hiện tại: zoom sâu sắc nét (17.0) để nhìn rõ đường phố xung quanh
-                val desiredFocusZoom = min(view.maxZoomLevel, 17.0)
-                val shouldBoostZoom = (tripStartRequested || recenterRequested) && view.zoomLevelDouble < 16.5
-                val effectiveZoom = if (shouldBoostZoom) desiredFocusZoom else view.zoomLevelDouble
+                // Yêu cầu 1 (Start Navigation): Bấm Bắt đầu lập tức zoom vào đúng vị trí GPS ở ZOOM_LEVEL_DEFAULT_TRACKING
+                // (nếu GPS chưa có ngay lúc bấm, sẽ lập tức snap + zoom ngay khi có GPS đầu tiên!)
+                val shouldSnapToStartGps = pendingInitialGpsSnapOnStart && state.myLocation != null
+                val defaultTrackingZoom = min(view.maxZoomLevel, NavigationCameraConfig.ZOOM_LEVEL_DEFAULT_TRACKING)
 
-                if (tripStartRequested) {
-                    lastHandledTripStartToken = state.tripStartRequestToken
+                // Yêu cầu 3 (Dynamic Speed-based Zoom): áp dụng mức zoom mục tiêu mượt khi tốc độ vượt ngưỡng duy trì
+                val dynamicZoomTarget = if (
+                    dynamicZoomRequested &&
+                    state.isTripNavigationActive &&
+                    state.followMyLocation &&
+                    state.dynamicZoomTargetLevel != null
+                ) {
+                    state.dynamicZoomTargetLevel.coerceIn(view.minZoomLevel, view.maxZoomLevel)
+                } else {
+                    null
+                }
+                if (dynamicZoomRequested) {
+                    lastHandledDynamicZoomToken = state.dynamicZoomRequestToken
                 }
 
-                if (tripStartRequested || recenterRequested || (state.followMyLocation && (locationMoved || headingChangedDuringTrip))) {
+                val shouldForceZoom = shouldSnapToStartGps ||
+                    (tripStartRequested && state.myLocation == null) ||
+                    (recenterRequested && view.zoomLevelDouble < defaultTrackingZoom - 0.5) ||
+                    dynamicZoomTarget != null
+
+                val targetZoom = when {
+                    shouldSnapToStartGps -> defaultTrackingZoom
+                    tripStartRequested -> defaultTrackingZoom
+                    dynamicZoomTarget != null -> dynamicZoomTarget
+                    recenterRequested && view.zoomLevelDouble < defaultTrackingZoom - 0.5 -> defaultTrackingZoom
+                    else -> view.zoomLevelDouble
+                }
+
+                if (shouldSnapToStartGps) {
+                    pendingInitialGpsSnapOnStart = false
+                }
+
+                if (
+                    shouldSnapToStartGps ||
+                    tripStartRequested ||
+                    recenterRequested ||
+                    dynamicZoomTarget != null ||
+                    (state.followMyLocation && (locationMoved || headingChangedDuringTrip))
+                ) {
                     lastHandledRecenterToken = state.recenterRequestToken
                     lastAnimatedLocation = loc
                     lastCameraHeading = state.headingDegrees
-                    val cameraTargetGeo = if (state.isTripNavigationActive && state.followMyLocation) {
-                        // Đẩy tâm camera về phía trước theo hướng đi để mũi tên nằm ở vùng 1/3 dưới màn hình giống Google Maps
-                        val lookAheadMeters = lookAheadDistanceMetersForZoom(effectiveZoom)
+                    val cameraTargetGeo = if (shouldSnapToStartGps) {
+                        // Khi vừa bấm Bắt đầu: đặt tâm đúng ngay vị trí GPS hiện tại
+                        myGeo
+                    } else if (state.isTripNavigationActive && state.followMyLocation) {
+                        // Khi đang chạy: đẩy tâm camera về phía trước theo hướng đi để mũi tên ở 1/3 dưới màn hình
+                        val lookAheadMeters = lookAheadDistanceMetersForZoom(targetZoom)
                         val aheadPt = GeoMath.destinationPoint(
                             origin = loc,
                             bearingDegrees = state.headingDegrees.toDouble(),
@@ -636,8 +704,13 @@ fun OsmDroidRideMapView(
                     } else {
                         myGeo
                     }
-                    if (shouldBoostZoom) {
-                        view.controller.animateTo(cameraTargetGeo, effectiveZoom, 380L)
+                    if (shouldForceZoom) {
+                        val animMs = if (dynamicZoomTarget != null) {
+                            NavigationCameraConfig.DYNAMIC_ZOOM_ANIMATION_MS
+                        } else {
+                            380L
+                        }
+                        view.controller.animateTo(cameraTargetGeo, targetZoom, animMs)
                     } else {
                         view.controller.animateTo(cameraTargetGeo)
                     }

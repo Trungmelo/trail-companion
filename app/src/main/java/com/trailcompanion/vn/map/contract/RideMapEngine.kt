@@ -58,6 +58,10 @@ data class RideMapRenderState(
     val recenterRequestToken: Int = 0,
     val zoomInRequestToken: Int = 0,
     val zoomOutRequestToken: Int = 0,
+    val dynamicZoomTargetLevel: Double? = null,
+    val dynamicZoomRequestToken: Int = 0,
+    val uTurnTargetPoint: GeoPoint3D? = null,
+    val uTurnTargetLabel: String? = null,
     val focusPoint: GeoPoint3D? = null,
     val focusPointToken: Int = 0
 )

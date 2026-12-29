@@ -10,6 +10,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
@@ -20,6 +21,10 @@ import android.media.ToneGenerator
 import android.os.Build
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -73,12 +78,25 @@ class DnTuningBleObdModule(
     private val _telemetryState = MutableStateFlow(buildInitialTelemetry())
     override val telemetryState: StateFlow<ObdVehicleTelemetry> = _telemetryState.asStateFlow()
 
+    private val _diagnosticState = MutableStateFlow(ObdDiagnosticState())
+    val diagnosticState: StateFlow<ObdDiagnosticState> = _diagnosticState.asStateFlow()
+
+    private val rxLock = Any()
+    private val logTimeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
     private var bluetoothGatt: BluetoothGatt? = null
     private var writeCharacteristic: BluetoothGattCharacteristic? = null
+    private var notifyCharacteristic: BluetoothGattCharacteristic? = null
+    private var mtuFallbackJob: Job? = null
     private var scanJob: Job? = null
     private var pollJob: Job? = null
     private var demoJob: Job? = null
     private var rxBuffer = ByteArray(0)
+    private var rawRxHistory = ByteArray(0)
+    private var elmAsciiAccumulator = StringBuilder()
+    private var dnFramesCount = 0
+    private var elmFramesCount = 0
+    private var cccdWriteSucceeded = false
+    private var activeProtocol = DetectedObdProtocol.UNKNOWN
     private var smoothedRpm = 0f
     private var activeScanCallback: ScanCallback? = null
     private var lastCriticalBeepMs = 0L
@@ -312,13 +330,19 @@ class DnTuningBleObdModule(
                 val mac = device.address ?: return
                 val name = result.scanRecord?.deviceName ?: device.name ?: "Thiết bị BLE ($mac)"
                 val serviceUuids = result.scanRecord?.serviceUuids.orEmpty()
-                val hasNus = serviceUuids.any { it == ParcelUuid(DnTuningPacketParser.NUS_SERVICE_UUID) }
+                val hasKnownObdUuid = serviceUuids.any { pUuid ->
+                    val u = pUuid.uuid
+                    u == DnTuningPacketParser.NUS_SERVICE_UUID ||
+                        u == ObdDiagnosticAnalyzer.HM10_SERVICE_UUID ||
+                        u == ObdDiagnosticAnalyzer.ELM_FFF0_SERVICE_UUID ||
+                        u == ObdDiagnosticAnalyzer.VEEPEAK_18F0_SERVICE_UUID
+                }
 
                 val item = BleScannedDevice(
                     name = name,
                     macAddress = mac,
                     rssi = result.rssi,
-                    hasNordicUartService = hasNus
+                    hasNordicUartService = hasKnownObdUuid
                 )
                 synchronized(foundMap) {
                     foundMap[mac] = item
@@ -415,14 +439,28 @@ class DnTuningBleObdModule(
             .putString(KEY_LAST_DEVICE_NAME, resolvedName)
             .apply()
 
-        rxBuffer = ByteArray(0)
+        synchronized(rxLock) {
+            rxBuffer = ByteArray(0)
+            rawRxHistory = ByteArray(0)
+            elmAsciiAccumulator.setLength(0)
+            dnFramesCount = 0
+            elmFramesCount = 0
+            cccdWriteSucceeded = false
+            activeProtocol = DetectedObdProtocol.UNKNOWN
+        }
         smoothedRpm = 0f
+        _diagnosticState.value = ObdDiagnosticState(
+            isProbing = true,
+            diagnosisVerdictVn = "Đang kết nối BLE và dò cấu trúc dịch vụ GATT của $resolvedName..."
+        )
+        appendDiagLog("BLE", "Kết nối tới $resolvedName ($macAddress)...")
 
         _telemetryState.update {
             it.copy(
                 status = ObdConnectionStatus.CONNECTING,
                 adapterName = resolvedName,
                 adapterMac = macAddress,
+                framesReceived = 0L,
                 lastErrorMessage = null
             )
         }
@@ -439,16 +477,33 @@ class DnTuningBleObdModule(
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                runCatching { gatt.requestMtu(185) }
-                    .onFailure { gatt.discoverServices() }
+                appendDiagLog("BLE", "Đã nối GATT thành công (status=0). Đang xin MTU=185...")
+                mtuFallbackJob?.cancel()
+                mtuFallbackJob = scope.launch {
+                    delay(1_500L)
+                    if (bluetoothGatt == gatt && _diagnosticState.value.discoveredServices.isEmpty()) {
+                        appendDiagLog("WARN", "MTU callback chậm, tự động gọi discoverServices()...")
+                        runCatching { gatt.discoverServices() }
+                    }
+                }
+                val mtuReqOk = runCatching { gatt.requestMtu(185) }.getOrDefault(false)
+                if (!mtuReqOk) {
+                    mtuFallbackJob?.cancel()
+                    appendDiagLog("BLE", "Thiết bị không nhận requestMtu, gọi discoverServices() ngay.")
+                    runCatching { gatt.discoverServices() }
+                }
             } else {
+                mtuFallbackJob?.cancel()
                 pollJob?.cancel()
                 writeCharacteristic = null
+                notifyCharacteristic = null
                 val errorNote = if (status != BluetoothGatt.GATT_SUCCESS) {
                     "Ngắt kết nối BLE (mã $status). Kiểm tra khóa điện xe đã bật ON chưa."
                 } else {
                     null
                 }
+                appendDiagLog("BLE", "Ngắt kết nối GATT (status=$status, newState=$newState)")
+                _diagnosticState.update { it.copy(isProbing = false) }
                 _telemetryState.update {
                     it.copy(
                         status = ObdConnectionStatus.DISCONNECTED,
@@ -462,12 +517,23 @@ class DnTuningBleObdModule(
 
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            mtuFallbackJob?.cancel()
+            appendDiagLog("BLE", "MTU đàm phán: $mtu bytes (status=$status). Đang dò GATT Services...")
+            _diagnosticState.update { it.copy(negotiatedMtu = mtu) }
             gatt.discoverServices()
         }
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            mtuFallbackJob?.cancel()
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                appendDiagLog("WARN", "discoverServices thất bại (status=$status)")
+                _diagnosticState.update {
+                    it.copy(
+                        isProbing = false,
+                        diagnosisVerdictVn = "Không dò được GATT Services trên thiết bị BLE (status=$status)."
+                    )
+                }
                 _telemetryState.update {
                     it.copy(
                         status = ObdConnectionStatus.DISCONNECTED,
@@ -477,43 +543,87 @@ class DnTuningBleObdModule(
                 return
             }
 
-            val nusService = gatt.getService(DnTuningPacketParser.NUS_SERVICE_UUID)
-            if (nusService == null) {
-                _telemetryState.update {
-                    it.copy(
-                        status = ObdConnectionStatus.DISCONNECTED,
-                        lastErrorMessage = "Thiết bị này không có Nordic UART Service (6e400001) của cục OBD DN Tuning."
-                    )
-                }
-                gatt.disconnect()
-                return
+            // Chọn kênh UART đa chuẩn: Nordic UART -> HM-10 -> ELM FFF0 -> Veepeak 18F0 -> Custom GATT
+            val resolved = resolveUartProfile(gatt)
+            writeCharacteristic = resolved.writeChar
+            notifyCharacteristic = resolved.notifyChar
+
+            val serviceSummaries = gatt.services.map { svc ->
+                ObdGattServiceSummary(
+                    uuid = svc.uuid.toString(),
+                    knownLabel = ObdDiagnosticAnalyzer.knownServiceLabel(svc.uuid),
+                    characteristics = svc.characteristics.map { ch ->
+                        ObdGattCharSummary(
+                            uuid = ch.uuid.toString(),
+                            propertiesText = describeCharProperties(ch.properties),
+                            isSelectedWrite = ch.uuid == resolved.writeChar?.uuid,
+                            isSelectedNotify = ch.uuid == resolved.notifyChar?.uuid
+                        )
+                    }
+                )
             }
 
-            writeCharacteristic = nusService.getCharacteristic(DnTuningPacketParser.NUS_WRITE_CHAR_UUID)
-            val notifyChar = nusService.getCharacteristic(DnTuningPacketParser.NUS_NOTIFY_CHAR_UUID)
+            appendDiagLog(
+                "BLE",
+                "Tìm thấy ${serviceSummaries.size} service • Chọn profile: ${resolved.profileName} " +
+                    "(TX=${resolved.writeChar?.uuid?.toString()?.take(8) ?: "NONE"}, " +
+                    "RX=${resolved.notifyChar?.uuid?.toString()?.take(8) ?: "NONE"})"
+            )
+            _diagnosticState.update {
+                it.copy(
+                    selectedTransportProfile = resolved.profileName,
+                    discoveredServices = serviceSummaries
+                )
+            }
+
+            val notifyChar = resolved.notifyChar
             if (notifyChar == null) {
+                appendDiagLog("WARN", "Không tìm thấy characteristic có Notify hoặc Indicate!")
+                refreshDiagnosisVerdict()
+                _diagnosticState.update { it.copy(isProbing = false) }
                 _telemetryState.update {
                     it.copy(
-                        status = ObdConnectionStatus.DISCONNECTED,
-                        lastErrorMessage = "Thiếu kênh Notify (6e400003) trên thiết bị BLE."
+                        status = ObdConnectionStatus.CONNECTED,
+                        lastErrorMessage = "Đã nối BLE nhưng thiết bị thiếu kênh Notify/Indicate. Xem mục Chẩn đoán bên dưới."
                     )
                 }
-                gatt.disconnect()
                 return
             }
 
-            gatt.setCharacteristicNotification(notifyChar, true)
+            val supportsNotify = (notifyChar.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
+            val supportsIndicate = (notifyChar.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+            val descriptorVal = if (supportsNotify) {
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            } else {
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            }
+            val modeName = if (supportsNotify) "NOTIFY" else if (supportsIndicate) "INDICATE" else "NONE"
+
+            val localSetOk = gatt.setCharacteristicNotification(notifyChar, true)
+            _diagnosticState.update { it.copy(notifyMode = "$modeName (local=$localSetOk)") }
+            appendDiagLog("BLE", "Bật $modeName cho ${notifyChar.uuid.toString().take(8)} (local=$localSetOk)")
+
             val cccd = notifyChar.getDescriptor(DnTuningPacketParser.CCCD_UUID)
             if (cccd != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                } else {
-                    @Suppress("DEPRECATION")
-                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    @Suppress("DEPRECATION")
-                    gatt.writeDescriptor(cccd)
+                val writeSubmitted = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeDescriptor(cccd, descriptorVal) == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        @Suppress("DEPRECATION")
+                        cccd.value = descriptorVal
+                        @Suppress("DEPRECATION")
+                        gatt.writeDescriptor(cccd)
+                    }
+                }.getOrDefault(false)
+                appendDiagLog("BLE", "Gửi lệnh ghi CCCD ($modeName): submitted=$writeSubmitted")
+                if (!writeSubmitted) {
+                    cccdWriteSucceeded = false
+                    _diagnosticState.update { it.copy(cccdWriteStatus = "Gửi CCCD thất bại") }
+                    onNotifyReady(gatt)
                 }
             } else {
+                cccdWriteSucceeded = true
+                _diagnosticState.update { it.copy(cccdWriteStatus = "Không cần CCCD (OK)") }
                 onNotifyReady(gatt)
             }
         }
@@ -524,7 +634,24 @@ class DnTuningBleObdModule(
             status: Int
         ) {
             if (descriptor.uuid == DnTuningPacketParser.CCCD_UUID) {
+                cccdWriteSucceeded = (status == BluetoothGatt.GATT_SUCCESS)
+                val statusLabel = if (cccdWriteSucceeded) "OK (status=0)" else "LỖI (status=$status)"
+                _diagnosticState.update { it.copy(cccdWriteStatus = statusLabel) }
+                appendDiagLog(if (cccdWriteSucceeded) "BLE" else "WARN", "Kết quả ghi CCCD: $statusLabel")
                 onNotifyReady(gatt)
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                _diagnosticState.update { it.copy(txSuccessCount = it.txSuccessCount + 1) }
+            } else {
+                _diagnosticState.update { it.copy(txFailCount = it.txFailCount + 1) }
+                appendDiagLog("WARN", "Ghi TX thất bại trên ${characteristic.uuid.toString().take(8)} (status=$status)")
             }
         }
 
@@ -547,6 +674,92 @@ class DnTuningBleObdModule(
         }
     }
 
+    private data class ResolvedUartProfile(
+        val profileName: String,
+        val writeChar: BluetoothGattCharacteristic?,
+        val notifyChar: BluetoothGattCharacteristic?
+    )
+
+    private fun resolveUartProfile(gatt: BluetoothGatt): ResolvedUartProfile {
+        // 1. Nordic UART Service (DN Tuning / nRF52)
+        gatt.getService(DnTuningPacketParser.NUS_SERVICE_UUID)?.let { svc ->
+            val w = svc.getCharacteristic(DnTuningPacketParser.NUS_WRITE_CHAR_UUID)
+                ?: svc.characteristics.firstOrNull { isCharWritable(it) }
+            val n = svc.getCharacteristic(DnTuningPacketParser.NUS_NOTIFY_CHAR_UUID)
+                ?: svc.characteristics.firstOrNull { isCharNotifiable(it) }
+            if (n != null) return ResolvedUartProfile("Nordic UART (6E400001)", w, n)
+        }
+
+        // 2. HM-10 / JDY / CC2541 BLE Serial (0xFFE0 -> 0xFFE1)
+        gatt.getService(ObdDiagnosticAnalyzer.HM10_SERVICE_UUID)?.let { svc ->
+            val c = svc.getCharacteristic(ObdDiagnosticAnalyzer.HM10_CHAR_UUID)
+            val w = c?.takeIf { isCharWritable(it) } ?: svc.characteristics.firstOrNull { isCharWritable(it) }
+            val n = c?.takeIf { isCharNotifiable(it) } ?: svc.characteristics.firstOrNull { isCharNotifiable(it) }
+            if (n != null) return ResolvedUartProfile("HM-10 BLE Serial (FFE0)", w, n)
+        }
+
+        // 3. ELM327 / Vgate BLE (0xFFF0 -> FFF2 write / FFF1 notify)
+        gatt.getService(ObdDiagnosticAnalyzer.ELM_FFF0_SERVICE_UUID)?.let { svc ->
+            val w = svc.getCharacteristic(ObdDiagnosticAnalyzer.ELM_FFF2_WRITE_UUID)
+                ?: svc.getCharacteristic(ObdDiagnosticAnalyzer.ELM_FFF1_NOTIFY_UUID)?.takeIf { isCharWritable(it) }
+                ?: svc.characteristics.firstOrNull { isCharWritable(it) }
+            val n = svc.getCharacteristic(ObdDiagnosticAnalyzer.ELM_FFF1_NOTIFY_UUID)
+                ?: svc.characteristics.firstOrNull { isCharNotifiable(it) }
+            if (n != null) return ResolvedUartProfile("ELM327 BLE (FFF0)", w, n)
+        }
+
+        // 4. Veepeak / OBDLink BLE (0x18F0 -> 2AF1 write / 2AF0 notify)
+        gatt.getService(ObdDiagnosticAnalyzer.VEEPEAK_18F0_SERVICE_UUID)?.let { svc ->
+            val w = svc.getCharacteristic(ObdDiagnosticAnalyzer.VEEPEAK_2AF1_WRITE_UUID)
+                ?: svc.characteristics.firstOrNull { isCharWritable(it) }
+            val n = svc.getCharacteristic(ObdDiagnosticAnalyzer.VEEPEAK_2AF0_NOTIFY_UUID)
+                ?: svc.characteristics.firstOrNull { isCharNotifiable(it) }
+            if (n != null) return ResolvedUartProfile("Veepeak / OBDLink (18F0)", w, n)
+        }
+
+        // 5. Fallback tự động tìm trên mọi Custom Service không phải hệ thống
+        val customServices = gatt.services.filterNot { svc ->
+            val lower = svc.uuid.toString().lowercase(Locale.US)
+            ObdDiagnosticAnalyzer.STANDARD_GENERIC_SKIP_PREFIXES.any { lower.startsWith(it) }
+        }
+        for (svc in customServices) {
+            val n = svc.characteristics.firstOrNull { isCharNotifiable(it) }
+            val w = svc.characteristics.firstOrNull { isCharWritable(it) }
+            if (n != null && w != null) {
+                return ResolvedUartProfile("Custom GATT (${svc.uuid.toString().take(8).uppercase(Locale.US)})", w, n)
+            }
+        }
+        // Fallback cuối: chỉ cần có kênh Notify (ECU tự stream không cần lệnh poll)
+        for (svc in customServices) {
+            val n = svc.characteristics.firstOrNull { isCharNotifiable(it) }
+            if (n != null) {
+                val w = customServices.flatMap { it.characteristics }.firstOrNull { isCharWritable(it) }
+                return ResolvedUartProfile("Custom RX-Only (${svc.uuid.toString().take(8).uppercase(Locale.US)})", w, n)
+            }
+        }
+        return ResolvedUartProfile("Không có kênh UART", null, null)
+    }
+
+    private fun isCharWritable(ch: BluetoothGattCharacteristic): Boolean {
+        val p = ch.properties
+        return (p and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0 ||
+            (p and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+    }
+
+    private fun isCharNotifiable(ch: BluetoothGattCharacteristic): Boolean {
+        val p = ch.properties
+        return (p and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
+            (p and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+    }
+
+    private fun describeCharProperties(props: Int): String = buildList {
+        if ((props and BluetoothGattCharacteristic.PROPERTY_READ) != 0) add("R")
+        if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) add("W")
+        if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) add("WNR")
+        if ((props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) add("NOTIFY")
+        if ((props and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) add("INDICATE")
+    }.joinToString("/").ifBlank { "NONE" }
+
     private fun onNotifyReady(gatt: BluetoothGatt) {
         _telemetryState.update {
             it.copy(
@@ -554,67 +767,357 @@ class DnTuningBleObdModule(
                 lastErrorMessage = null
             )
         }
-        startReadOnlyPollingLoop(gatt)
+        startAutoProbeAndReadOnlyLoop(gatt)
+    }
+
+    /**
+     * Cho phép người dùng bấm "Tự dò loại OBD & Test lỗi" lại bất cứ lúc nào khi đang kết nối
+     * (ví dụ sau khi vừa bật khóa điện ON hoặc nổ máy xe).
+     */
+    fun runManualDiagnosticProbe(): Result<Unit> {
+        val gatt = bluetoothGatt
+            ?: return Result.failure(IllegalStateException("Chưa kết nối cục OBD Bluetooth. Hãy bấm 'Dò cục OBD' trước."))
+        synchronized(rxLock) {
+            rawRxHistory = ByteArray(0)
+            elmAsciiAccumulator.setLength(0)
+            rxBuffer = ByteArray(0)
+        }
+        appendDiagLog("PROBE", "Người dùng kích hoạt chạy lại quy trình tự dò loại OBD...")
+        startAutoProbeAndReadOnlyLoop(gatt)
+        return Result.success(Unit)
+    }
+
+    fun clearDiagnosticLogs() {
+        _diagnosticState.update { it.copy(logs = emptyList()) }
     }
 
     @SuppressLint("MissingPermission")
-    private fun writeBytes(gatt: BluetoothGatt, payload: ByteArray) {
-        val ch = writeCharacteristic ?: return
-        runCatching {
+    private fun writeBytes(gatt: BluetoothGatt, payload: ByteArray, label: String = ""): Boolean {
+        val ch = writeCharacteristic ?: return false
+        val useNoResponse = (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        val writeType = if (useNoResponse) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
+        val ok = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                } else {
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                }
-                gatt.writeCharacteristic(ch, payload, writeType)
+                gatt.writeCharacteristic(ch, payload, writeType) == BluetoothStatusCodes.SUCCESS
             } else {
+                @Suppress("DEPRECATION")
+                ch.writeType = writeType
                 @Suppress("DEPRECATION")
                 ch.value = payload
                 @Suppress("DEPRECATION")
                 gatt.writeCharacteristic(ch)
             }
+        }.getOrDefault(false)
+
+        _diagnosticState.update { cur ->
+            cur.copy(
+                txSentCount = cur.txSentCount + 1,
+                txFailCount = if (ok) cur.txFailCount else cur.txFailCount + 1
+            )
         }
+        if (label.isNotBlank()) {
+            appendDiagLog(
+                if (ok) "TX" else "WARN",
+                "$label (${if (ok) "gửi OK" else "gửi LỖI"})",
+                hexBytes = ObdDiagnosticAnalyzer.formatHex(payload, 24),
+                asciiPreview = ObdDiagnosticAnalyzer.formatSafeAscii(payload, 24)
+            )
+        }
+        return ok
     }
 
     /**
-     * Vòng lặp giữ nhịp chỉ đọc:
-     * 1) Gửi gói Heartbeat (5A 5A 4B B4 05) để đánh thức ECU mà không tác động bất kỳ map nào.
-     * 2) Nếu đã nhận khung 0xA1 từ ECU hoặc sau nhịp khởi động, gửi gói giữ nhịp đúng với mapMode hiện hành.
+     * Quy trình Tự dò loại OBD an toàn (100% chỉ đọc, không gửi lệnh ghi map):
+     * 1) Nghe thụ động 1.2s xem ECU độ có tự stream dữ liệu không.
+     * 2) Thử bộ lệnh chỉ-đọc DN Tuning (Heartbeat + Poll 0x69). Nếu nhận khung 53-byte -> chạy vòng lặp DN Tuning ~4Hz.
+     * 3) Thử bộ lệnh chỉ-đọc ELM327 ASCII (`ATI`, `ATRV`, `ATDP`, `0100`). Nếu nhận ELM327 -> tự chạy vòng lặp đọc PID chuẩn!
+     * 4) Nếu vẫn chưa khớp chuẩn nào -> phân tích mẫu byte thô HEX/ASCII, báo kết luận bắt bệnh & tiếp tục nghe thụ động.
      */
-    private fun startReadOnlyPollingLoop(gatt: BluetoothGatt) {
+    private fun startAutoProbeAndReadOnlyLoop(gatt: BluetoothGatt) {
         pollJob?.cancel()
         pollJob = scope.launch {
-            // Đánh thức nhẹ bằng Heartbeat
-            repeat(3) {
-                if (!isActive) return@launch
-                writeBytes(gatt, DnTuningPacketParser.CMD_HEARTBEAT)
-                delay(350L)
-                if (_telemetryState.value.framesReceived > 0L) return@repeat
+            _diagnosticState.update {
+                it.copy(
+                    isProbing = true,
+                    diagnosisVerdictVn = "Đang chạy quy trình tự dò loại OBD (an toàn chỉ đọc)..."
+                )
             }
 
-            // Gửi giữ nhịp đọc sensor liên tục ~4Hz (giữ nguyên map hiện tại của ECU)
-            while (isActive && _telemetryState.value.status == ObdConnectionStatus.CONNECTED) {
-                val currentMap = _telemetryState.value.activeMapMode ?: 1
-                writeBytes(gatt, DnTuningPacketParser.buildReadOnlyPollCommand(currentMap))
-                delay(250L)
+            // Giai đoạn 1: Nghe thụ động 1.2 giây xem ECU có tự phát gói tin không
+            appendDiagLog("PROBE", "Bước 1/3: Nghe thụ động 1.2s (không gửi lệnh)...")
+            delay(1_200L)
+
+            if (dnFramesCount > 0) {
+                activeProtocol = DetectedObdProtocol.DN_TUNING_BINARY
+                finishProbeAndRunDnTuningLoop(gatt)
+                return@launch
             }
+
+            // Giai đoạn 2: Thử lệnh chỉ-đọc DN Tuning
+            if (writeCharacteristic != null) {
+                appendDiagLog("PROBE", "Bước 2/3: Thử lệnh chỉ-đọc DN Tuning (Heartbeat + Poll)...")
+                repeat(2) { idx ->
+                    if (!isActive) return@launch
+                    writeBytes(gatt, DnTuningPacketParser.CMD_HEARTBEAT, "DN Heartbeat #${idx + 1}")
+                    delay(380L)
+                    if (dnFramesCount > 0) return@repeat
+                }
+                if (dnFramesCount == 0) {
+                    repeat(2) { idx ->
+                        if (!isActive) return@launch
+                        val currentMap = _telemetryState.value.activeMapMode ?: 1
+                        writeBytes(gatt, DnTuningPacketParser.buildReadOnlyPollCommand(currentMap), "DN Poll Map$currentMap #${idx + 1}")
+                        delay(380L)
+                        if (dnFramesCount > 0) return@repeat
+                    }
+                }
+            }
+
+            if (dnFramesCount > 0) {
+                activeProtocol = DetectedObdProtocol.DN_TUNING_BINARY
+                finishProbeAndRunDnTuningLoop(gatt)
+                return@launch
+            }
+
+            // Giai đoạn 3: Thử lệnh ASCII chỉ-đọc chuẩn ELM327 / OBD-II (ATI, ATE0, ATRV, ATDP, 0100)
+            if (writeCharacteristic != null) {
+                appendDiagLog("PROBE", "Bước 3/3: Thử nhận diện chuẩn ELM327 OBD-II (ATI / ATRV / 0100)...")
+                for (cmd in Elm327PacketParser.PROBE_COMMANDS) {
+                    if (!isActive) return@launch
+                    writeBytes(gatt, cmd.toByteArray(Charsets.US_ASCII), "ELM Probe '${cmd.trim()}'")
+                    delay(420L)
+                    if (dnFramesCount > 0) {
+                        activeProtocol = DetectedObdProtocol.DN_TUNING_BINARY
+                        finishProbeAndRunDnTuningLoop(gatt)
+                        return@launch
+                    }
+                }
+            }
+
+            val isElmDetected = synchronized(rxLock) {
+                val ascii = String(rawRxHistory, Charsets.US_ASCII)
+                elmFramesCount > 0 ||
+                    _diagnosticState.value.elmChipIdentity != null ||
+                    Elm327PacketParser.looksLikeElm327Text(ascii)
+            }
+
+            if (isElmDetected) {
+                activeProtocol = DetectedObdProtocol.ELM327_ASCII
+                appendDiagLog("PROBE", "Nhận diện chuẩn ELM327 OBD-II! Chuyển sang chế độ đọc PID trực tiếp.")
+                _diagnosticState.update { it.copy(isProbing = false) }
+                refreshDiagnosisVerdict()
+                runElm327LivePollingLoop(gatt)
+                return@launch
+            }
+
+            // Chưa nhận diện được chuẩn cố định -> tổng hợp kết luận chẩn đoán & giữ kết nối nghe thụ động để bắt raw log
+            _diagnosticState.update { it.copy(isProbing = false) }
+            refreshDiagnosisVerdict()
+            appendDiagLog("PROBE", "Hoàn tất dò tự động: ${_diagnosticState.value.diagnosisVerdictVn}")
+        }
+    }
+
+    private suspend fun finishProbeAndRunDnTuningLoop(gatt: BluetoothGatt) {
+        appendDiagLog("PROBE", "Khớp chuẩn DN Tuning 53-byte! Chuyển sang đọc cảm biến ~4Hz.")
+        _diagnosticState.update { it.copy(isProbing = false) }
+        refreshDiagnosisVerdict()
+        while (scope.isActive && _telemetryState.value.status == ObdConnectionStatus.CONNECTED && bluetoothGatt == gatt) {
+            val currentMap = _telemetryState.value.activeMapMode ?: 1
+            writeBytes(gatt, DnTuningPacketParser.buildReadOnlyPollCommand(currentMap))
+            delay(250L)
+        }
+    }
+
+    private suspend fun runElm327LivePollingLoop(gatt: BluetoothGatt) {
+        var idx = 0
+        while (scope.isActive && _telemetryState.value.status == ObdConnectionStatus.CONNECTED && bluetoothGatt == gatt) {
+            val cmd = Elm327PacketParser.LIVE_POLL_COMMANDS[idx % Elm327PacketParser.LIVE_POLL_COMMANDS.size]
+            writeBytes(gatt, cmd.toByteArray(Charsets.US_ASCII))
+            idx++
+            delay(320L)
         }
     }
 
     private fun handleIncomingBleBytes(chunk: ByteArray) {
         if (chunk.isEmpty()) return
-        val combined = ByteArray(rxBuffer.size + chunk.size)
-        System.arraycopy(rxBuffer, 0, combined, 0, rxBuffer.size)
-        System.arraycopy(chunk, 0, combined, rxBuffer.size, chunk.size)
 
-        val extracted = DnTuningPacketParser.extractSensorFrames(combined)
-        rxBuffer = extracted.remainingBuffer
+        val extractedFrames: List<ByteArray>
+        val elmParsed: Elm327PacketParser.Elm327ParsedValues?
+        val totalBytesNow: Int
+        val hexSample: String
+        val asciiSample: String
+
+        synchronized(rxLock) {
+            // 1. Lưu lịch sử raw RX (tối đa 512 byte gần nhất) cho Hộp Chẩn đoán
+            val nextHistory = ByteArray(rawRxHistory.size + chunk.size)
+            System.arraycopy(rawRxHistory, 0, nextHistory, 0, rawRxHistory.size)
+            System.arraycopy(chunk, 0, nextHistory, rawRxHistory.size, chunk.size)
+            rawRxHistory = if (nextHistory.size > 512) {
+                nextHistory.copyOfRange(nextHistory.size - 512, nextHistory.size)
+            } else {
+                nextHistory
+            }
+            totalBytesNow = _diagnosticState.value.rxTotalBytes + chunk.size
+            hexSample = ObdDiagnosticAnalyzer.formatHex(chunk, 48)
+            asciiSample = ObdDiagnosticAnalyzer.formatSafeAscii(chunk, 60)
+
+            // 2. Thử tách khung nhị phân 53 byte DN Tuning (đã bảo vệ đồng bộ rxLock!)
+            val combined = ByteArray(rxBuffer.size + chunk.size)
+            System.arraycopy(rxBuffer, 0, combined, 0, rxBuffer.size)
+            System.arraycopy(chunk, 0, combined, rxBuffer.size, chunk.size)
+            val extracted = DnTuningPacketParser.extractSensorFrames(combined)
+            rxBuffer = extracted.remainingBuffer
+            extractedFrames = extracted.frames
+
+            // 3. Đồng thời thử gom chuỗi ASCII ELM327 nếu chưa khóa DN Tuning
+            elmParsed = if (extractedFrames.isEmpty() && activeProtocol != DetectedObdProtocol.DN_TUNING_BINARY) {
+                elmAsciiAccumulator.append(String(chunk, Charsets.US_ASCII))
+                if (elmAsciiAccumulator.length > 512) {
+                    elmAsciiAccumulator.delete(0, elmAsciiAccumulator.length - 256)
+                }
+                val text = elmAsciiAccumulator.toString()
+                if (text.contains('>') || text.contains('\r') || text.contains('\n')) {
+                    val parsed = Elm327PacketParser.parseResponse(text)
+                    if (text.contains('>')) elmAsciiAccumulator.setLength(0)
+                    parsed
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        }
+
+        _diagnosticState.update { cur ->
+            cur.copy(
+                rxChunkCount = cur.rxChunkCount + 1,
+                rxTotalBytes = totalBytesNow,
+                lastRawHexPreview = hexSample,
+                lastRawAsciiPreview = asciiSample,
+                elmChipIdentity = elmParsed?.chipIdentity ?: cur.elmChipIdentity,
+                elmProtocolName = elmParsed?.protocolName ?: cur.elmProtocolName
+            )
+        }
+
+        // Ghi log 25 chunk RX đầu tiên (hoặc mỗi khi đang dò/chưa giải mã được) để không tràn bộ nhớ khi chạy lâu
+        if (_diagnosticState.value.isProbing || (dnFramesCount == 0 && elmFramesCount == 0) || _diagnosticState.value.rxChunkCount <= 8) {
+            appendDiagLog(
+                "RX",
+                "Nhận ${chunk.size}B",
+                hexBytes = hexSample,
+                asciiPreview = asciiSample
+            )
+        }
 
         val cfg = _config.value
-        for (frame in extracted.frames) {
+        for (frame in extractedFrames) {
             val parsed = DnTuningPacketParser.parseSensorFrame(frame, cfg) ?: continue
+            dnFramesCount++
+            _diagnosticState.update { it.copy(validFramesCount = dnFramesCount + elmFramesCount) }
             applyParsedFrame(parsed, isDemo = false)
+        }
+
+        if (elmParsed != null && elmParsed.hasAnyLiveMetric) {
+            elmFramesCount++
+            _diagnosticState.update { it.copy(validFramesCount = dnFramesCount + elmFramesCount) }
+            applyElm327Metrics(elmParsed)
+        }
+
+        if (!_diagnosticState.value.isProbing && dnFramesCount == 0 && elmFramesCount == 0) {
+            refreshDiagnosisVerdict()
+        }
+    }
+
+    private fun applyElm327Metrics(values: Elm327PacketParser.Elm327ParsedValues) {
+        val cfg = _config.value
+        val nowMs = System.currentTimeMillis()
+        _telemetryState.update { cur ->
+            val nextRpm = values.rpm ?: cur.engineRpm
+            val nextEct = values.ectCelsius ?: cur.coolantTempExact
+            val nextBat = values.batteryVoltage ?: cur.batteryVoltage
+            val next = cur.copy(
+                status = ObdConnectionStatus.CONNECTED,
+                engineRpm = nextRpm,
+                ecuSpeedKmh = values.vehicleSpeedKmh ?: cur.ecuSpeedKmh,
+                coolantTempCelsius = nextEct?.roundToInt() ?: cur.coolantTempCelsius,
+                coolantTempExact = nextEct,
+                intakeAirTempCelsius = values.iatCelsius ?: cur.intakeAirTempCelsius,
+                batteryVoltage = nextBat,
+                throttlePercent = values.tpsPercent ?: cur.throttlePercent,
+                mapKpa = values.mapKpa ?: cur.mapKpa,
+                ignitionAdvanceDeg = values.ignitionDeg ?: cur.ignitionAdvanceDeg,
+                peakRpm = maxOf(cur.peakRpm, nextRpm ?: 0),
+                peakEctCelsius = when {
+                    nextEct == null -> cur.peakEctCelsius
+                    cur.peakEctCelsius == null -> nextEct
+                    else -> maxOf(cur.peakEctCelsius, nextEct)
+                },
+                minBatteryVoltage = when {
+                    nextBat == null || nextBat <= 1f -> cur.minBatteryVoltage
+                    cur.minBatteryVoltage == null -> nextBat
+                    else -> minOf(cur.minBatteryVoltage, nextBat)
+                },
+                maxBatteryVoltage = when {
+                    nextBat == null || nextBat <= 1f -> cur.maxBatteryVoltage
+                    cur.maxBatteryVoltage == null -> nextBat
+                    else -> maxOf(cur.maxBatteryVoltage, nextBat)
+                },
+                framesReceived = cur.framesReceived + 1L,
+                lastFrameTimestampMs = nowMs,
+                lastErrorMessage = null
+            )
+            val alerts = VehicleAlertEvaluator.evaluateAlerts(next, cfg)
+            next.copy(
+                activeAlerts = alerts,
+                highestAlertSeverity = alerts.firstOrNull()?.severity
+            )
+        }
+    }
+
+    private fun refreshDiagnosisVerdict() {
+        val rawSnapshot = synchronized(rxLock) { rawRxHistory.copyOf() }
+        val diag = _diagnosticState.value
+        val analysis = ObdDiagnosticAnalyzer.analyzeSession(
+            recentRxBytes = rawSnapshot,
+            dnFramesDecoded = dnFramesCount,
+            elmFramesDecoded = elmFramesCount,
+            txSentCount = diag.txSentCount,
+            txSuccessCount = diag.txSuccessCount,
+            cccdWriteSucceeded = cccdWriteSucceeded,
+            hasWriteChar = writeCharacteristic != null,
+            hasNotifyChar = notifyCharacteristic != null,
+            elmChipIdentity = diag.elmChipIdentity
+        )
+        _diagnosticState.update {
+            it.copy(
+                detectedProtocol = analysis.detectedProtocol,
+                diagnosisVerdictVn = analysis.verdictVn,
+                diagnosisSuggestionsVn = analysis.suggestionsVn
+            )
+        }
+    }
+
+    private fun appendDiagLog(
+        tag: String,
+        message: String,
+        hexBytes: String? = null,
+        asciiPreview: String? = null
+    ) {
+        val ts = synchronized(logTimeFormat) { logTimeFormat.format(Date()) }
+        val entry = ObdDiagnosticLogEntry(
+            timestampText = ts,
+            tag = tag,
+            message = message,
+            hexBytes = hexBytes,
+            asciiPreview = asciiPreview
+        )
+        _diagnosticState.update { cur ->
+            val updated = (cur.logs + entry).takeLast(80)
+            cur.copy(logs = updated)
         }
     }
 
@@ -857,9 +1360,12 @@ class DnTuningBleObdModule(
 
     @SuppressLint("MissingPermission")
     private fun closeGattInternal() {
+        mtuFallbackJob?.cancel()
+        mtuFallbackJob = null
         pollJob?.cancel()
         pollJob = null
         writeCharacteristic = null
+        notifyCharacteristic = null
         val gatt = bluetoothGatt
         bluetoothGatt = null
         if (gatt != null) {
@@ -883,7 +1389,11 @@ class DnTuningBleObdModule(
     private fun isLikelyObdName(name: String): Boolean {
         val up = name.uppercase()
         return up.contains("DN") || up.contains("TUNING") || up.contains("OBD") ||
-            up.contains("ECU") || up.contains("ESP") || up.contains("UART")
+            up.contains("ECU") || up.contains("ESP") || up.contains("UART") ||
+            up.contains("ELM") || up.contains("VGATE") || up.contains("VLINK") ||
+            up.contains("VEEPEAK") || up.contains("ARACER") || up.contains("REDLEO") ||
+            up.contains("APITECH") || up.contains("UMA") || up.contains("JUKEN") ||
+            up.contains("HM-") || up.contains("JDY")
     }
 
     companion object {

@@ -229,9 +229,43 @@ enum class ManeuverDirection(val labelVn: String) {
     SLIGHT_RIGHT("Chếch phải"),
     TURN_RIGHT("Rẽ phải"),
     SHARP_RIGHT("Cua gắt phải"),
+    U_TURN("Quay đầu"),
     ARRIVE("Sắp tới đích"),
     OFF_ROUTE("Quay lại lộ trình")
 }
+
+/**
+ * Cảnh báo đường khó sau khi tự động tìm lại tuyến (chặt hẻm liên tục / đường quá hẹp chỉ vừa 1 xe máy).
+ */
+data class NarrowRoadAlert(
+    val id: String,
+    val headlineVn: String,
+    val detailVn: String,
+    val consecutiveAlleyTurnsCount: Int = 0,
+    val isSingleMotoWidth: Boolean = false,
+    val hasForestOrOvergrownRoad: Boolean = false,
+    val routeName: String = ""
+)
+
+/**
+ * Điểm quay đầu (U-turn) dễ nhất tiếp theo khi người chạy chọn nút "Quay đầu".
+ */
+data class UTurnGuidanceState(
+    val targetPoint: GeoPoint3D,
+    val labelVn: String,
+    val detailVn: String = ""
+)
+
+/**
+ * Trạng thái UI của bộ tự động tìm lại tuyến (Auto-Rerouting), cảnh báo đường hẹp và quay đầu U-turn.
+ */
+data class AutoRerouteUiState(
+    val isRerouting: Boolean = false,
+    val isFindingUTurn: Boolean = false,
+    val narrowRoadAlert: NarrowRoadAlert? = null,
+    val activeUTurnGuidance: UTurnGuidanceState? = null,
+    val lastRerouteSummaryVn: String? = null
+)
 
 data class TripNavigationHint(
     val direction: ManeuverDirection = ManeuverDirection.STRAIGHT,

@@ -641,4 +641,244 @@ class CoreLogicUnitTest {
         val rapidAlerts = com.trailcompanion.vn.obd.VehicleAlertEvaluator.evaluateAlerts(rapidHeatTelemetry, crfCfg)
         assertTrue(rapidAlerts.any { it.code == "ECT_RAPID_RISE" })
     }
+
+    @Test
+    fun dynamicSpeedZoomController_enforcesHoldDurationsAndHysteresisBuffer40To50Kmh() {
+        val controller = com.trailcompanion.vn.map.contract.DynamicSpeedZoomController()
+        assertEquals(
+            com.trailcompanion.vn.map.contract.NavigationCameraConfig.ZOOM_LEVEL_DEFAULT_TRACKING,
+            controller.currentTargetZoom,
+            0.001
+        )
+
+        // > 50 km/h mới được 2.5 giây -> chưa Zoom Out
+        assertNull(controller.onSpeedSample(55f, nowMs = 1_000L))
+        assertNull(controller.onSpeedSample(58f, nowMs = 3_500L))
+        // Đủ 3 giây liên tục (> 50 km/h) -> tự động Zoom Out
+        val zoomedOut = controller.onSpeedSample(60f, nowMs = 4_000L)
+        assertEquals(
+            com.trailcompanion.vn.map.contract.NavigationCameraConfig.ZOOM_LEVEL_HIGH_SPEED_OUT,
+            zoomedOut!!,
+            0.001
+        )
+
+        // Giảm vào vùng đệm 40..50 km/h trong 20 giây -> giữ nguyên mức zoom, không giật nhảy
+        assertNull(controller.onSpeedSample(48f, nowMs = 5_000L))
+        assertNull(controller.onSpeedSample(40f, nowMs = 15_000L))
+        assertNull(controller.onSpeedSample(50f, nowMs = 25_000L))
+        assertEquals(
+            com.trailcompanion.vn.map.contract.NavigationCameraConfig.ZOOM_LEVEL_HIGH_SPEED_OUT,
+            controller.currentTargetZoom,
+            0.001
+        )
+
+        // < 40 km/h được 8 giây rồi vọt lên vùng đệm 45 km/h -> reset bộ đếm 10 giây
+        assertNull(controller.onSpeedSample(35f, nowMs = 30_000L))
+        assertNull(controller.onSpeedSample(32f, nowMs = 38_000L))
+        assertNull(controller.onSpeedSample(45f, nowMs = 39_000L))
+        // Bắt đầu đếm lại từ mốc 40_000L: sau 9 giây vẫn chưa Zoom In
+        assertNull(controller.onSpeedSample(30f, nowMs = 40_000L))
+        assertNull(controller.onSpeedSample(25f, nowMs = 49_000L))
+        // Đủ 10 giây liên tục < 40 km/h -> tự động Zoom In
+        val zoomedIn = controller.onSpeedSample(28f, nowMs = 50_000L)
+        assertEquals(
+            com.trailcompanion.vn.map.contract.NavigationCameraConfig.ZOOM_LEVEL_LOW_SPEED_IN,
+            zoomedIn!!,
+            0.001
+        )
+    }
+
+    @Test
+    fun autoReroutingService_ranksByStrictPriorityAndDetectsNarrowAlleyAndUTurn() {
+        val straightPts = listOf(
+            GeoPoint3D(10.7700, 106.7000),
+            GeoPoint3D(10.7850, 106.7000)
+        )
+
+        // 1. Ưu tiên 1: Tuyến ngắn hơn rõ rệt thắng ngay
+        val shortCandidate = com.trailcompanion.vn.routing.ScoredRouteCandidate(
+            candidate = com.trailcompanion.vn.routing.OsrmRouteCandidate(straightPts, 1_500.0, 200.0, emptyList()),
+            distanceMeters = 1_500.0,
+            trafficCongestionIndex = 0.9,
+            easeOfRidingScore = 60.0,
+            consecutiveAlleyTurnsCount = 0,
+            isSingleMotoWidth = false,
+            hasForestOrOvergrownRoad = false,
+            sharpTurnCount = 0
+        )
+        val longEasyCandidate = shortCandidate.copy(
+            distanceMeters = 2_400.0,
+            trafficCongestionIndex = 0.1,
+            easeOfRidingScore = 115.0
+        )
+        val p1Winner = com.trailcompanion.vn.routing.AutoReroutingService.selectBestRouteByPriority(
+            listOf(longEasyCandidate, shortCandidate)
+        )
+        assertEquals(1_500.0, p1Winner!!.distanceMeters, 0.1)
+
+        // 2. Ưu tiên 2: Khoảng cách xấp xỉ bằng nhau -> tuyến ít traffic hơn thắng
+        val heavyTraffic = shortCandidate.copy(distanceMeters = 2_000.0, trafficCongestionIndex = 0.95, easeOfRidingScore = 110.0)
+        val lightTraffic = shortCandidate.copy(distanceMeters = 2_040.0, trafficCongestionIndex = 0.20, easeOfRidingScore = 85.0)
+        val p2Winner = com.trailcompanion.vn.routing.AutoReroutingService.selectBestRouteByPriority(
+            listOf(heavyTraffic, lightTraffic)
+        )
+        assertEquals(0.20, p2Winner!!.trafficCongestionIndex, 0.001)
+
+        // 3. Ưu tiên 3: Khoảng cách & traffic ngang nhau -> tuyến rộng, dễ đi (tránh hẻm/rừng/cỏ) thắng
+        val alleyForestSteps = listOf(
+            com.trailcompanion.vn.routing.OsrmRouteStepInfo("Hẻm 12", "", 80.0, 15.0, "turn", "left"),
+            com.trailcompanion.vn.routing.OsrmRouteStepInfo("Hẻm 12/4", "", 65.0, 14.0, "turn", "right"),
+            com.trailcompanion.vn.routing.OsrmRouteStepInfo("Hẻm 12/8", "", 70.0, 15.0, "turn", "left")
+        )
+        val narrowOsmTags = listOf(
+            com.trailcompanion.vn.routing.OsmRoadEnvironmentTag(
+                highway = "service",
+                widthMeters = 1.8,
+                isNarrow = true,
+                service = "alley",
+                surface = "grass",
+                landuseTag = "forest"
+            )
+        )
+        val wideOsmTags = listOf(
+            com.trailcompanion.vn.routing.OsmRoadEnvironmentTag(
+                highway = "primary",
+                widthMeters = 12.0,
+                lanes = 4,
+                surface = "asphalt"
+            )
+        )
+        val rawCandidate = com.trailcompanion.vn.routing.OsrmRouteCandidate(straightPts, 2_000.0, 180.0, alleyForestSteps)
+        val narrowScored = com.trailcompanion.vn.routing.AutoReroutingService.analyzeRouteCandidate(rawCandidate, narrowOsmTags, "Đích")
+        val wideScored = com.trailcompanion.vn.routing.AutoReroutingService.analyzeRouteCandidate(
+            rawCandidate.copy(steps = emptyList()),
+            wideOsmTags,
+            "Đích"
+        )
+        assertTrue(narrowScored.isSingleMotoWidth)
+        assertTrue(narrowScored.consecutiveAlleyTurnsCount >= 3)
+        assertTrue(narrowScored.hasForestOrOvergrownRoad)
+        assertTrue(narrowScored.narrowRoadAlert != null)
+        assertNull(wideScored.narrowRoadAlert)
+        assertTrue(wideScored.easeOfRidingScore > narrowScored.easeOfRidingScore)
+
+        val p3Winner = com.trailcompanion.vn.routing.AutoReroutingService.selectBestRouteByPriority(
+            listOf(
+                narrowScored.copy(trafficCongestionIndex = 0.30),
+                wideScored.copy(trafficCongestionIndex = 0.30)
+            )
+        )
+        assertEquals(wideScored.easeOfRidingScore, p3Winner!!.easeOfRidingScore, 0.01)
+
+        // 4. Tìm điểm quay đầu dễ nhất ưu tiên vòng xuyến phía trước
+        val overpassUTurn = """
+            {
+              "elements": [
+                {
+                  "type": "way",
+                  "tags": {"junction": "roundabout", "name": "Vòng xoay Dân Chủ"},
+                  "geometry": [{"lat": 10.7715, "lon": 106.7000}]
+                }
+              ]
+            }
+        """.trimIndent()
+        val uTurnSpot = com.trailcompanion.vn.routing.AutoReroutingService.parseEasiestUTurnFromOverpass(
+            jsonText = overpassUTurn,
+            currentLocation = GeoPoint3D(10.7700, 106.7000),
+            headingDegrees = 0f
+        )
+        assertTrue(uTurnSpot != null)
+        assertTrue(uTurnSpot!!.labelVn.contains("Vòng xuyến"))
+    }
+
+    @Test
+    fun navigationOffRoute40mAndDestinationAutoStop_workAccurately() {
+        // Đoạn đường thẳng dài ~1.1km theo hướng Bắc
+        val start = GeoPoint3D(10.7700, 106.7000)
+        val end = GeoPoint3D(10.7800, 106.7000)
+        val track = com.trailcompanion.vn.parser.TrailFileParser.buildTrailTrack(
+            name = "Tuyến thẳng",
+            description = "",
+            format = com.trailcompanion.vn.core.model.TrailFormat.ROUTE,
+            points = listOf(start, end),
+            waypoints = emptyList()
+        )
+
+        // Đứng ngay giữa đoạn thẳng, lệch 15m -> KHÔNG báo lệch tuyến (kiểm tra đo vuông góc tới đoạn)
+        val onRoadNearMid = GeoMath.destinationPoint(GeoPoint3D(10.7750, 106.7000), 90.0, 15.0)
+        val onRoadProgress = GeoMath.computeRideProgress(onRoadNearMid, 35f, track, emptyList())
+        assertEquals(false, onRoadProgress.isOffRoute)
+
+        // Lệch khỏi tuyến 55m (> 40m) -> báo isOffRoute = true
+        val offRoadPoint = GeoMath.destinationPoint(GeoPoint3D(10.7750, 106.7000), 90.0, 55.0)
+        val offRoadProgress = GeoMath.computeRideProgress(offRoadPoint, 35f, track, emptyList())
+        assertEquals(true, offRoadProgress.isOffRoute)
+        assertTrue(offRoadProgress.offRouteDistanceMeters > 40.0)
+
+        // Auto-Stop tại Điểm cuối: 2 mẫu liên tiếp trong bán kính 30m -> trả true
+        val arrivalDetector = com.trailcompanion.vn.map.contract.DestinationArrivalDetector()
+        arrivalDetector.reset(track, end)
+        assertEquals(false, arrivalDetector.update(GeoPoint3D(10.7750, 106.7000), 550.0))
+        val nearDest = GeoMath.destinationPoint(end, 180.0, 18.0)
+        assertEquals(false, arrivalDetector.update(nearDest, 18.0)) // Mẫu 1 xác nhận
+        assertEquals(true, arrivalDetector.update(nearDest, 18.0))  // Mẫu 2 -> Tự động tắt điều hướng!
+
+        // Tuyến vòng tròn (Điểm đầu ≈ Điểm cuối): chưa đi xa > 80m thì KHÔNG tắt nhầm ngay lúc xuất phát
+        val loopTrack = com.trailcompanion.vn.parser.TrailFileParser.buildTrailTrack(
+            name = "Vòng lặp",
+            description = "",
+            format = com.trailcompanion.vn.core.model.TrailFormat.GPX,
+            points = listOf(start, GeoPoint3D(10.7720, 106.7000), start),
+            waypoints = emptyList()
+        )
+        arrivalDetector.reset(loopTrack, start)
+        assertEquals(false, arrivalDetector.update(start, 20.0))
+        assertEquals(false, arrivalDetector.update(start, 20.0))
+        // Sau khi đi xa > 80m rồi quay về đích -> Auto-Stop kích hoạt
+        assertEquals(false, arrivalDetector.update(GeoPoint3D(10.7720, 106.7000), 220.0))
+        assertEquals(false, arrivalDetector.update(start, 10.0))
+        assertEquals(true, arrivalDetector.update(start, 10.0))
+    }
+
+    @Test
+    fun obdDiagnosticsAndElm327Parser_identifiesElm327CustomBinaryAndNoResponse() {
+        // 1. Giải mã phản hồi ELM327 chuẩn (chip ID, điện áp, RPM, ECT, TPS)
+        val elmRaw = "ELM327 v1.5\r\n13.8V\r\n41 0C 1F 40\r\n41 05 82\r\n41 11 80\r\n>"
+        assertTrue(com.trailcompanion.vn.obd.Elm327PacketParser.looksLikeElm327Text(elmRaw))
+        val parsedElm = com.trailcompanion.vn.obd.Elm327PacketParser.parseResponse(elmRaw)
+        assertEquals("ELM327 v1.5", parsedElm.chipIdentity)
+        assertEquals(13.8f, parsedElm.batteryVoltage!!, 0.05f)
+        assertEquals(2000, parsedElm.rpm)          // (0x1F40 = 8000) / 4 = 2000 RPM
+        assertEquals(90.0f, parsedElm.ectCelsius!!, 0.1f) // 0x82 (130) - 40 = 90°C
+        assertEquals(50, parsedElm.tpsPercent)     // 128/255 ≈ 50%
+
+        // 2. Chẩn đoán nhận 0 byte RX khi BLE đã nối -> báo rõ nguyên nhân khóa điện / handshake ECU độ
+        val silentDiag = com.trailcompanion.vn.obd.ObdDiagnosticAnalyzer.analyzeSession(
+            recentRxBytes = ByteArray(0),
+            dnFramesDecoded = 0,
+            elmFramesDecoded = 0,
+            txSentCount = 6,
+            txSuccessCount = 6,
+            cccdWriteSucceeded = true,
+            hasWriteChar = true,
+            hasNotifyChar = true
+        )
+        assertEquals(com.trailcompanion.vn.obd.DetectedObdProtocol.UNKNOWN, silentDiag.detectedProtocol)
+        assertTrue(silentDiag.verdictVn.contains("0 byte RX"))
+
+        // 3. Chẩn đoán luồng nhị phân từ ECU độ khác định dạng DN Tuning 53-byte
+        val customBinary = byteArrayOf(0xAA.toByte(), 0x55, 0x01, 0x10, 0x00, 0xF2.toByte(), 0x0D)
+        val customDiag = com.trailcompanion.vn.obd.ObdDiagnosticAnalyzer.analyzeSession(
+            recentRxBytes = customBinary,
+            dnFramesDecoded = 0,
+            elmFramesDecoded = 0,
+            txSentCount = 4,
+            txSuccessCount = 4,
+            cccdWriteSucceeded = true,
+            hasWriteChar = true,
+            hasNotifyChar = true
+        )
+        assertEquals(com.trailcompanion.vn.obd.DetectedObdProtocol.CUSTOM_ECU_BINARY, customDiag.detectedProtocol)
+        assertTrue(customDiag.verdictVn.contains("0xAA"))
+    }
 }
